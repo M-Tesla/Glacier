@@ -533,6 +533,205 @@ int64_t carquet_rle_decode_all(
     return carquet_rle_decoder_get_batch(&dec, output, max_values);
 }
 
+static int dict_f64(const uint8_t* dict, int dict_width, uint32_t ix, double* out) {
+    if (dict_width == 8) {
+        uint64_t bits = (uint64_t)dict[(size_t)ix * 8]
+            | ((uint64_t)dict[(size_t)ix * 8 + 1] << 8)
+            | ((uint64_t)dict[(size_t)ix * 8 + 2] << 16)
+            | ((uint64_t)dict[(size_t)ix * 8 + 3] << 24)
+            | ((uint64_t)dict[(size_t)ix * 8 + 4] << 32)
+            | ((uint64_t)dict[(size_t)ix * 8 + 5] << 40)
+            | ((uint64_t)dict[(size_t)ix * 8 + 6] << 48)
+            | ((uint64_t)dict[(size_t)ix * 8 + 7] << 56);
+        memcpy(out, &bits, 8);
+        return 1;
+    }
+    if (dict_width == 4) {
+        uint32_t bits = (uint32_t)dict[(size_t)ix * 4]
+            | ((uint32_t)dict[(size_t)ix * 4 + 1] << 8)
+            | ((uint32_t)dict[(size_t)ix * 4 + 2] << 16)
+            | ((uint32_t)dict[(size_t)ix * 4 + 3] << 24);
+        float f;
+        memcpy(&f, &bits, 4);
+        *out = (double)f;
+        return 1;
+    }
+    return 0;
+}
+
+static int scatter_one(const uint32_t* keys, int64_t at,
+                        const uint8_t* dict, int32_t ndict, int dict_width,
+                        double* sums, uint64_t* counts, uint32_t nslots,
+                        uint32_t vi) {
+    uint32_t ki = keys[at];
+    double v;
+    if (ki >= nslots || vi >= (uint32_t)ndict) return 0;
+    if (!dict_f64(dict, dict_width, vi, &v)) return 0;
+    sums[ki] += v;
+    counts[ki] += 1;
+    return 1;
+}
+
+int64_t carquet_rle_scatter_f64(
+    const uint8_t* input,
+    size_t input_size,
+    int bit_width,
+    const uint32_t* keys,
+    const uint8_t* dict,
+    int32_t ndict,
+    int dict_width,
+    double* sums,
+    uint64_t* counts,
+    uint32_t nslots,
+    int64_t max_values) {
+
+    if (!input || !keys || !dict || !sums || !counts || ndict <= 0 || nslots == 0 ||
+        max_values <= 0 || (dict_width != 4 && dict_width != 8)) {
+        return -1;
+    }
+    carquet_rle_decoder_t dec;
+    carquet_rle_decoder_init(&dec, input, input_size, bit_width);
+    int64_t read = 0;
+
+    while (read < max_values && carquet_rle_decoder_has_next(&dec)) {
+        if (dec.run_remaining <= 0) {
+            if (!start_new_run(&dec)) break;
+        }
+        if (dec.in_rle_run) {
+            int64_t to_fill = max_values - read;
+            if (to_fill > dec.run_remaining) to_fill = dec.run_remaining;
+            uint32_t vi = dec.rle_value;
+            double v;
+            if (vi >= (uint32_t)ndict || !dict_f64(dict, dict_width, vi, &v)) return -1;
+            for (int64_t i = 0; i < to_fill; i++) {
+                uint32_t ki = keys[read + i];
+                if (ki >= nslots) return -1;
+                sums[ki] += v;
+                counts[ki] += 1;
+            }
+            dec.run_remaining -= to_fill;
+            read += to_fill;
+        } else {
+            while (read < max_values && dec.run_remaining >= 8 &&
+                   dec.bitpack_pos >= dec.bitpack_count &&
+                   dec.bit_width >= 1) {
+                int64_t groups = dec.run_remaining / 8;
+                int64_t room = (max_values - read) / 8;
+                if (room < groups) groups = room;
+                if (groups > 4) groups = 4;
+                if (groups < 1) break;
+                size_t nbytes = (size_t)groups * (size_t)dec.bit_width;
+                if (dec.pos + nbytes > dec.size) break;
+                uint32_t tmp[32];
+                size_t used = carquet_bitunpack_32(
+                    dec.data + dec.pos, (size_t)groups * 8, dec.bit_width, tmp);
+                if (used == 0 || used > nbytes) break;
+                int64_t n = groups * 8;
+                for (int64_t i = 0; i < n; i++) {
+                    if (!scatter_one(keys, read + i, dict, ndict, dict_width,
+                                     sums, counts, nslots, tmp[i])) {
+                        return -1;
+                    }
+                }
+                dec.pos += used;
+                dec.run_remaining -= n;
+                read += n;
+            }
+            while (read < max_values && dec.run_remaining > 0) {
+                if (dec.bitpack_pos >= dec.bitpack_count) {
+                    if (!fill_bitpack_buffer(&dec)) break;
+                }
+                while (read < max_values && dec.bitpack_pos < dec.bitpack_count &&
+                       dec.run_remaining > 0) {
+                    if (!scatter_one(keys, read, dict, ndict, dict_width,
+                                     sums, counts, nslots,
+                                     dec.bitpack_buffer[dec.bitpack_pos])) {
+                        return -1;
+                    }
+                    dec.bitpack_pos++;
+                    dec.run_remaining--;
+                    read++;
+                }
+            }
+        }
+    }
+    return read;
+}
+
+static int count_add(uint32_t* counts, int32_t ncounts, uint32_t value, int64_t n) {
+    if (ncounts <= 0 || value >= (uint32_t)ncounts || n < 0) return 0;
+    uint64_t next = (uint64_t)counts[value] + (uint64_t)n;
+    if (next > UINT32_MAX) return 0;
+    counts[value] = (uint32_t)next;
+    return 1;
+}
+
+int64_t carquet_rle_count_all(
+    const uint8_t* input,
+    size_t input_size,
+    int bit_width,
+    uint32_t* counts,
+    int32_t ncounts,
+    int64_t max_values) {
+
+    if (!counts || ncounts <= 0 || max_values <= 0) return 0;
+    carquet_rle_decoder_t dec;
+    carquet_rle_decoder_init(&dec, input, input_size, bit_width);
+    int64_t read = 0;
+
+    while (read < max_values && carquet_rle_decoder_has_next(&dec)) {
+        if (dec.run_remaining <= 0) {
+            if (!start_new_run(&dec)) break;
+        }
+        if (dec.in_rle_run) {
+            int64_t to_fill = max_values - read;
+            if (to_fill > dec.run_remaining) to_fill = dec.run_remaining;
+            if (!count_add(counts, ncounts, dec.rle_value, to_fill)) return -1;
+            dec.run_remaining -= to_fill;
+            read += to_fill;
+        } else {
+            while (read < max_values && dec.run_remaining >= 8 &&
+                   dec.bitpack_pos >= dec.bitpack_count &&
+                   dec.bit_width >= 1) {
+                int64_t groups = dec.run_remaining / 8;
+                int64_t room = (max_values - read) / 8;
+                if (room < groups) groups = room;
+                if (groups > 256) groups = 256;
+                if (groups < 1) break;
+                size_t nbytes = (size_t)groups * (size_t)dec.bit_width;
+                if (dec.pos + nbytes > dec.size) break;
+                uint32_t tmp[2048];
+                size_t used = carquet_bitunpack_32(
+                    dec.data + dec.pos, (size_t)groups * 8, dec.bit_width, tmp);
+                if (used == 0 || used > nbytes) break;
+                int64_t n = groups * 8;
+                int64_t i;
+                for (i = 0; i < n; i++) {
+                    uint32_t v = tmp[i];
+                    if (v >= (uint32_t)ncounts) return -1;
+                    counts[v]++;
+                }
+                dec.pos += used;
+                dec.run_remaining -= n;
+                read += n;
+            }
+            while (read < max_values && dec.run_remaining > 0) {
+                if (dec.bitpack_pos >= dec.bitpack_count) {
+                    if (!fill_bitpack_buffer(&dec)) break;
+                }
+                while (read < max_values && dec.bitpack_pos < dec.bitpack_count &&
+                       dec.run_remaining > 0) {
+                    if (!count_add(counts, ncounts, dec.bitpack_buffer[dec.bitpack_pos], 1)) return -1;
+                    dec.bitpack_pos++;
+                    dec.run_remaining--;
+                    read++;
+                }
+            }
+        }
+    }
+    return read;
+}
+
 int64_t carquet_rle_decode_levels(
     const uint8_t* input,
     size_t input_size,

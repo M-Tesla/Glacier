@@ -10,6 +10,7 @@ const Batch = glacier.Batch;
 const Column = glacier.batch.Column;
 const arrow_ipc = glacier.arrow_ipc;
 const rest_server = glacier.rest_server;
+const idle = glacier.idle;
 const glacier_catalog = glacier.glacier_catalog;
 
 extern fn glacier_tls_server(cert: [*:0]const u8, key: [*:0]const u8) ?*anyopaque;
@@ -32,6 +33,8 @@ pub const Handle = struct {
     /// Not owned. One RS256 provider. Null means the shared token, or no auth.
     keys: ?*const glacier.jwt.Set = null,
     closed: bool = false,
+    busy: std.atomic.Value(u32) = .init(0),
+    peers: idle.PeerGate = .{},
 
     pub fn port(self: Handle) u16 {
         return self.server.socket.address.getPort();
@@ -131,6 +134,8 @@ pub fn run(
     var rest = try rest_server.bindTls(gpa, io, warehouse, listen, tls_cert, tls_key);
     if (bearer) |tok| try rest.setBearer(tok);
     if (keys) |k| rest.setKeys(k);
+    if (!addrIsLoopback(rest.server.socket.address) and rest.token == null and keys == null)
+        return error.TokenRequired;
     defer rest.deinit();
     var fl = try bindDoor(gpa, io, warehouse, flight, tls_cert, tls_key, bearer, keys);
     defer fl.deinit();
@@ -148,16 +153,40 @@ pub fn run(
 }
 
 pub fn serveLoop(self: *Handle) std.Io.Cancelable!void {
+    var jobs: std.Io.Group = .init;
+    defer jobs.cancel(self.io);
     while (true) {
         const stream = self.server.accept(self.io) catch |err| switch (err) {
             error.Canceled, error.SocketNotListening => return,
             else => continue,
         };
-        serveConn(self, stream);
+        if (self.busy.load(.acquire) >= 64) {
+            var copy = stream;
+            copy.close(self.io);
+            continue;
+        }
+        const ticket = self.peers.admit(@intCast(stream.socket.handle)) orelse {
+            var copy = stream;
+            copy.close(self.io);
+            continue;
+        };
+        _ = self.busy.fetchAdd(1, .monotonic);
+        jobs.concurrent(self.io, serveConnJob, .{ self, stream, ticket }) catch {
+            serveConn(self, stream, ticket);
+            _ = self.busy.fetchSub(1, .monotonic);
+        };
     }
 }
 
-fn serveConn(self: *Handle, stream: net.Stream) void {
+fn serveConnJob(self: *Handle, stream: net.Stream, ticket: idle.Ticket) std.Io.Cancelable!void {
+    defer _ = self.busy.fetchSub(1, .monotonic);
+    serveConn(self, stream, ticket);
+}
+
+fn serveConn(self: *Handle, stream: net.Stream, ticket: idle.Ticket) void {
+    defer self.peers.release(ticket);
+    var guard = idle.Guard.arm(@intCast(stream.socket.handle));
+    defer guard.disarm();
     if (self.tls) |ctx| {
         serveConnTls(self, stream, ctx);
         return;
@@ -308,6 +337,7 @@ fn handleStream(
     defer arena.deinit();
     const a = arena.allocator();
 
+    if (streams.getPtr(frame.stream) == null and streams.count() >= 32) return error.Http2Preface;
     const gop = try streams.getOrPut(frame.stream);
     if (!gop.found_existing) {
         gop.value_ptr.* = .{};
@@ -335,6 +365,7 @@ fn handleStream(
         if (gop.value_ptr.cred.len > 0) self.gpa.free(gop.value_ptr.cred);
         gop.value_ptr.cred = try self.gpa.dupe(u8, raw);
     } else {
+        if (gop.value_ptr.data.items.len + payload.len > 8 * 1024 * 1024) return error.Http2Preface;
         try gop.value_ptr.data.appendSlice(self.gpa, payload);
     }
 

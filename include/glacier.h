@@ -77,7 +77,11 @@ GlacierDatabase *glacier_open_catalog(
     const char *token,
     char **err);
 
-/* Sized heap for WASM (JS copies a Uint8Array into linear memory). */
+/* Sized heap for WASM (JS copies a Uint8Array into linear memory).
+ * glacier_malloc_free and glacier_free both release that pointer.
+ * glacier_malloc_free ignores n. glacier_free also releases the error
+ * string written to *err by glacier_open. Do not pass a result error
+ * from glacier_result_error to either function. */
 void *glacier_malloc(size_t n);
 void glacier_malloc_free(void *p, size_t n);
 

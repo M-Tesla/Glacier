@@ -154,12 +154,7 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, warehouse: []const u8, reg
     try buf.appendSlice(allocator, "]\n}\n");
     const path = try catalogFile(allocator, warehouse);
     defer allocator.free(path);
-    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
-    defer file.close(io);
-    var wbuf: [1024]u8 = undefined;
-    var writer = file.writer(io, &wbuf);
-    try writer.interface.writeAll(buf.items);
-    try writer.interface.flush();
+    try vfs.writeAtomic(io, path, buf.items, false);
 }
 
 pub fn listNamespaces(allocator: std.mem.Allocator, t: Transport, warehouse: []const u8) ![][]const u8 {
@@ -193,10 +188,12 @@ pub fn tablePath(
 }
 
 pub fn defaultTablePath(allocator: std.mem.Allocator, warehouse: []const u8, namespace: []const u8, name: []const u8) ![]u8 {
+    if (!vfs.identSafe(namespace) or !vfs.identSafe(name)) return error.InvalidSyntax;
     return vfs.joinLocation(allocator, warehouse, try std.fmt.allocPrint(allocator, "{s}/{s}", .{ namespace, name }));
 }
 
 pub fn addNamespace(allocator: std.mem.Allocator, io: std.Io, warehouse: []const u8, namespace: []const u8) !void {
+    if (!vfs.identSafe(namespace)) return error.InvalidSyntax;
     var http: std.http.Client = .{ .allocator = allocator, .io = io };
     defer http.deinit();
     const t = Transport{ .allocator = allocator, .io = io, .http = &http };

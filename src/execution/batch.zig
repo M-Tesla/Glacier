@@ -46,12 +46,16 @@ pub const Column = struct {
     i128s: []i128 = &.{},
     decimal_precision: i32 = 0,
     decimal_scale: i32 = 0,
+    /// Parquet DATE stored as days since 1970-01-01.
+    logical_date: bool = false,
     /// Empty means every row is non-null. Otherwise `0` = null, `1` = valid.
     valid: []u8 = &.{},
 
     pub fn strAt(self: Column, row: usize) []const u8 {
+        if (row + 1 >= self.utf8.offsets.len) return "";
         const start = self.utf8.offsets[row];
         const end = self.utf8.offsets[row + 1];
+        if (start > end or end > self.utf8.bytes.len) return "";
         return self.utf8.bytes[start..end];
     }
 
@@ -198,6 +202,7 @@ fn gatherColumn(allocator: std.mem.Allocator, src: Column, idx: []const usize) !
         .len = idx.len,
         .decimal_precision = src.decimal_precision,
         .decimal_scale = src.decimal_scale,
+        .logical_date = src.logical_date,
     };
     switch (src.data_type) {
         .boolean => {

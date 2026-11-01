@@ -102,6 +102,8 @@ GLACIER_INTERNAL void *glacier_carquet_batch_open_filter_ex(
     int32_t batch_size,
     glacier_rg_hook *hook,
     int preserve_dict,
+    int threads,
+    int sum_dict,
     char *err_buf,
     size_t err_len);
 
@@ -115,7 +117,7 @@ GLACIER_INTERNAL void *glacier_carquet_batch_open_filter(
     size_t err_len)
 {
     return glacier_carquet_batch_open_filter_ex(
-        reader, cols, n_cols, batch_size, hook, 0, err_buf, err_len);
+        reader, cols, n_cols, batch_size, hook, 0, 0, 0, err_buf, err_len);
 }
 
 GLACIER_INTERNAL void *glacier_carquet_batch_open_filter_ex(
@@ -125,14 +127,19 @@ GLACIER_INTERNAL void *glacier_carquet_batch_open_filter_ex(
     int32_t batch_size,
     glacier_rg_hook *hook,
     int preserve_dict,
+    int threads,
+    int sum_dict,
     char *err_buf,
     size_t err_len)
 {
     carquet_error_t err = CARQUET_ERROR_INIT;
     carquet_batch_reader_config_t cfg;
     carquet_batch_reader_config_init(&cfg);
-    cfg.num_threads = 1;
+    /* 0 keeps the small worker pool. Negative stays on the caller thread,
+     * which is already one slice of a parallel scan. */
+    cfg.num_threads = threads < 0 ? -1 : 1;
     cfg.preserve_dictionaries = preserve_dict != 0;
+    cfg.sum_dictionaries = sum_dict != 0;
     if (batch_size > 0) cfg.batch_size = batch_size;
     if (cols && n_cols > 0) {
         cfg.column_indices = cols;
@@ -148,6 +155,14 @@ GLACIER_INTERNAL void *glacier_carquet_batch_open_filter_ex(
         err_buf[err_len - 1] = 0;
     }
     return br;
+}
+
+GLACIER_INTERNAL void glacier_carquet_batch_set_plain_page(
+    void *br,
+    void (*fn)(const uint8_t *data, size_t size, int32_t nvalues, void *ctx),
+    void *ctx)
+{
+    carquet_batch_reader_set_plain_page((carquet_batch_reader_t *)br, fn, ctx);
 }
 
 GLACIER_INTERNAL int glacier_carquet_batch_set_row_range(void *br, int64_t offset, int64_t limit) {
@@ -245,6 +260,21 @@ GLACIER_INTERNAL int glacier_carquet_rb_column_dict(
     return 0;
 }
 
+GLACIER_INTERNAL int glacier_carquet_rb_is_hist(void *batch, int32_t index) {
+    return carquet_row_batch_column_histogram((const carquet_row_batch_t *)batch, index);
+}
+
+GLACIER_INTERNAL int glacier_carquet_rb_plain(
+    void *batch,
+    int32_t index,
+    const uint8_t **blob,
+    int64_t *nbytes,
+    int64_t *nrows)
+{
+    return carquet_row_batch_column_plain(
+        (const carquet_row_batch_t *)batch, index, blob, nbytes, nrows);
+}
+
 GLACIER_INTERNAL int glacier_carquet_rb_column_list(
     void *batch,
     int32_t index,
@@ -322,6 +352,256 @@ typedef struct glacier_col_stats {
     uint8_t min_bytes[32];
     uint8_t max_bytes[32];
 } glacier_col_stats_t;
+
+typedef struct glacier_stat_bounds {
+    int32_t has_min_max;
+    int32_t min_exact;
+    int32_t max_exact;
+    int32_t has_null_count;
+    int64_t null_count;
+    int64_t num_values;
+    int32_t min_len;
+    int32_t max_len;
+    const uint8_t *min_ptr;
+    const uint8_t *max_ptr;
+} glacier_stat_bounds_t;
+
+extern carquet_status_t carquet_column_load_dictionary(
+    carquet_column_reader_t *reader,
+    carquet_error_t *error);
+
+/* 0: fixed-width dictionary copied into *out (malloc). 1: no usable dictionary.
+ * -1: could not read it. Caller frees *out with glacier_carquet_free_buf. */
+GLACIER_INTERNAL int glacier_carquet_copy_dict(
+    void *reader,
+    int32_t row_group,
+    int32_t column,
+    uint8_t **out,
+    int32_t *nvalues,
+    int32_t *width
+) {
+    carquet_error_t error = {0};
+    carquet_column_reader_t *col;
+    int32_t w = 0;
+    size_t bytes;
+    uint8_t *buf;
+
+    if (!reader || !out || !nvalues || !width) return -1;
+    *out = NULL;
+    *nvalues = 0;
+    *width = 0;
+    col = carquet_reader_get_column((carquet_reader_t *)reader, row_group, column, &error);
+    if (!col) return -1;
+    if (!col->col_meta || !col->col_meta->has_dictionary_page_offset) {
+        carquet_column_reader_free(col);
+        return 1;
+    }
+    if (carquet_column_load_dictionary(col, &error) != CARQUET_OK) {
+        carquet_column_reader_free(col);
+        return -1;
+    }
+    switch (col->type) {
+        case CARQUET_PHYSICAL_INT32:
+        case CARQUET_PHYSICAL_FLOAT:
+            w = 4;
+            break;
+        case CARQUET_PHYSICAL_INT64:
+        case CARQUET_PHYSICAL_DOUBLE:
+            w = 8;
+            break;
+        default:
+            carquet_column_reader_free(col);
+            return 1;
+    }
+    if (col->dictionary_count <= 0 || col->dictionary_count > (1 << 20) || !col->dictionary_data) {
+        carquet_column_reader_free(col);
+        return 1;
+    }
+    bytes = (size_t)w * (size_t)col->dictionary_count;
+    buf = (uint8_t *)malloc(bytes);
+    if (!buf) {
+        carquet_column_reader_free(col);
+        return -1;
+    }
+    memcpy(buf, col->dictionary_data, bytes);
+    *out = buf;
+    *nvalues = col->dictionary_count;
+    *width = w;
+    carquet_column_reader_free(col);
+    return 0;
+}
+
+GLACIER_INTERNAL void glacier_carquet_free_buf(void *p) {
+    free(p);
+}
+
+static int chunk_dictionary_only(const parquet_column_metadata_t *meta) {
+    int dict = 0;
+    int plain = 0;
+    int32_t i;
+    if (!meta || !meta->has_dictionary_page_offset || !meta->encodings) return 0;
+    for (i = 0; i < meta->num_encodings; i++) {
+        carquet_encoding_t enc = meta->encodings[i];
+        if (enc == CARQUET_ENCODING_PLAIN_DICTIONARY || enc == CARQUET_ENCODING_RLE_DICTIONARY)
+            dict = 1;
+        else if (enc == CARQUET_ENCODING_PLAIN)
+            plain = 1;
+    }
+    return dict && !plain;
+}
+
+/* 0: sums[key index] is the grouped sum of this row group. 1: this chunk is
+ * not a dense dictionary pair, caller keeps the normal scan. -1: could not
+ * allocate. Caller frees the three buffers with glacier_carquet_free_buf. */
+GLACIER_INTERNAL int glacier_carquet_group_scatter(
+    void *reader,
+    int32_t row_group,
+    int32_t key_col,
+    int32_t val_col,
+    uint8_t **key_dict,
+    int32_t *key_n,
+    int32_t *key_width,
+    double **sums_out,
+    uint64_t **counts_out,
+    uint32_t *nslots
+) {
+    carquet_error_t error = {0};
+    carquet_column_reader_t *key = NULL;
+    carquet_column_reader_t *val = NULL;
+    uint32_t *keys = NULL;
+    uint8_t *key_bytes = NULL;
+    double *sums = NULL;
+    uint64_t *counts = NULL;
+    carquet_pair_sum_t pair;
+    int64_t nrows;
+    int64_t got;
+    int32_t kn = 0;
+    int32_t kw = 0;
+    int rc = 1;
+
+    if (!reader || !key_dict || !key_n || !key_width || !sums_out || !counts_out || !nslots)
+        return -1;
+    *key_dict = NULL;
+    *key_n = 0;
+    *key_width = 0;
+    *sums_out = NULL;
+    *counts_out = NULL;
+    *nslots = 0;
+
+    key = carquet_reader_get_column((carquet_reader_t *)reader, row_group, key_col, &error);
+    if (!key) return -1;
+    if (key->max_rep_level != 0 || !key->all_present || !chunk_dictionary_only(key->col_meta) ||
+        (key->type != CARQUET_PHYSICAL_INT32 && key->type != CARQUET_PHYSICAL_INT64)) {
+        carquet_column_reader_free(key);
+        return 1;
+    }
+    val = carquet_reader_get_column((carquet_reader_t *)reader, row_group, val_col, &error);
+    if (!val) {
+        carquet_column_reader_free(key);
+        return -1;
+    }
+    nrows = key->col_meta->num_values;
+    if (val->max_rep_level != 0 || !val->all_present || !chunk_dictionary_only(val->col_meta) ||
+        (val->type != CARQUET_PHYSICAL_FLOAT && val->type != CARQUET_PHYSICAL_DOUBLE) ||
+        !val->col_meta || val->col_meta->num_values != nrows || nrows < 0) {
+        goto done;
+    }
+    if (nrows == 0) {
+        rc = 0;
+        goto done;
+    }
+    if ((uint64_t)nrows > (uint64_t)SIZE_MAX / sizeof(uint32_t)) {
+        rc = -1;
+        goto done;
+    }
+    keys = (uint32_t *)malloc((size_t)nrows * sizeof(uint32_t));
+    if (!keys) {
+        rc = -1;
+        goto done;
+    }
+    key->preserve_dictionary = true;
+    got = carquet_column_read_batch(key, keys, nrows, NULL, NULL);
+    if (got != nrows || !key->dictionary_data || key->dictionary_count <= 0 ||
+        key->dictionary_count > (1 << 20)) {
+        goto done;
+    }
+    kn = key->dictionary_count;
+    kw = key->type == CARQUET_PHYSICAL_INT64 ? 8 : 4;
+    key_bytes = (uint8_t *)malloc((size_t)kw * (size_t)kn);
+    sums = (double *)calloc((size_t)kn, sizeof(double));
+    counts = (uint64_t *)calloc((size_t)kn, sizeof(uint64_t));
+    if (!key_bytes || !sums || !counts) {
+        rc = -1;
+        goto done;
+    }
+    memcpy(key_bytes, key->dictionary_data, (size_t)kw * (size_t)kn);
+
+    val->preserve_dictionary = true;
+    if (carquet_column_load_dictionary(val, &error) != CARQUET_OK ||
+        val->dictionary_count <= 0 || val->dictionary_count > (1 << 20) ||
+        !val->dictionary_data) {
+        goto done;
+    }
+    memset(&pair, 0, sizeof(pair));
+    pair.keys = keys;
+    pair.key_n = nrows;
+    pair.sums = sums;
+    pair.counts = counts;
+    pair.nslots = (uint32_t)kn;
+    pair.active = 1;
+    val->pair = &pair;
+    got = carquet_column_read_batch(val, NULL, nrows, NULL, NULL);
+    val->pair = NULL;
+    if (got != nrows || pair.failed || pair.row != nrows) goto done;
+
+    *key_dict = key_bytes;
+    *key_n = kn;
+    *key_width = kw;
+    *sums_out = sums;
+    *counts_out = counts;
+    *nslots = (uint32_t)kn;
+    key_bytes = NULL;
+    sums = NULL;
+    counts = NULL;
+    rc = 0;
+
+done:
+    free(keys);
+    free(key_bytes);
+    free(sums);
+    free(counts);
+    carquet_column_reader_free(key);
+    carquet_column_reader_free(val);
+    return rc;
+}
+
+GLACIER_INTERNAL int glacier_carquet_column_bounds(
+    void *reader,
+    int32_t row_group,
+    int32_t column,
+    glacier_stat_bounds_t *out
+) {
+    if (!reader || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    carquet_column_statistics_t st;
+    if (carquet_reader_column_statistics((carquet_reader_t *)reader, row_group, column, &st) != CARQUET_OK)
+        return -1;
+    out->has_min_max = st.has_min_max ? 1 : 0;
+    out->min_exact = st.is_min_value_exact ? 1 : 0;
+    out->max_exact = st.is_max_value_exact ? 1 : 0;
+    out->has_null_count = st.has_null_count ? 1 : 0;
+    out->null_count = st.null_count;
+    out->num_values = st.num_values;
+    if (st.has_min_max && st.min_value_size > 0 && st.min_value) {
+        out->min_ptr = (const uint8_t *)st.min_value;
+        out->min_len = st.min_value_size;
+    }
+    if (st.has_min_max && st.max_value_size > 0 && st.max_value) {
+        out->max_ptr = (const uint8_t *)st.max_value;
+        out->max_len = st.max_value_size;
+    }
+    return 0;
+}
 
 GLACIER_INTERNAL int glacier_carquet_column_stats(
     void *reader,

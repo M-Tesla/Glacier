@@ -156,8 +156,8 @@ pub const Reader = struct {
     }
 };
 
-var detail_buf: [256]u8 = undefined;
-var detail_len: usize = 0;
+threadlocal var detail_buf: [256]u8 = undefined;
+threadlocal var detail_len: usize = 0;
 
 pub fn lastDetail() []const u8 {
     return detail_buf[0..detail_len];

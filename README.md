@@ -8,7 +8,7 @@
 [![CI](https://github.com/M-Tesla/Glacier/actions/workflows/ci.yml/badge.svg)](https://github.com/M-Tesla/Glacier/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Status](https://img.shields.io/badge/status-0.7-blue.svg)]()
-[![Version](https://img.shields.io/badge/version-0.7.0-blue.svg)]()
+[![Version](https://img.shields.io/badge/version-0.7.1-blue.svg)]()
 
 </div>
 
@@ -16,7 +16,7 @@ Glacier is an OLAP engine. A connection is a session of named catalogs (a Parque
 
 The query engine is Zig 0.16. Parquet, Avro, and in-memory Arrow are small C libraries (carquet, libavro, nanoarrow), not a from-scratch codec stack.
 
-`glacier.version()` is **0.7.0**. That is the product number. `glacier.api_version()` is **2**: a query string may hold several statements, and the call returns the last result. A file path remains a one-catalog shortcut. 0.3 catalog session, 0.4 writes through the catalog, 0.5 `glacier serve`, 0.6 streaming, and 0.7 edge identity are this release. Linux `glacier-ui` is the same number. It was built and tested on **Linux**. The commands in this README are bash (`export`, `$ZIG`, `./zig-out/bin/glacier`, `libglacier.so`). They are not a Windows playbook; cmd/PowerShell, `.exe` / `.dll`, and paths will differ, and that path was not used here.
+`glacier.version()` is **0.7.1**. That is the product number. `glacier.api_version()` is **2**: a query string may hold several statements, and the call returns the last result. A file path remains a one-catalog shortcut. 0.3 catalog session, 0.4 writes through the catalog, 0.5 `glacier serve`, 0.6 streaming, and 0.7 edge identity are this release. Linux `glacier-ui` is the same number. It was built and tested on **Linux**. The commands in this README are bash (`export`, `$ZIG`, `./zig-out/bin/glacier`, `libglacier.so`). They are not a Windows playbook; cmd/PowerShell, `.exe` / `.dll`, and paths will differ, and that path was not used here.
 
 CI in this repo: `zig build test` on Linux and macOS; on Windows only `zig build` (compile, no test suite). Python tests and manylinux wheels (`manylinux_2_28` x86_64 and aarch64) run on Ubuntu. WASM on Ubuntu.
 
@@ -24,7 +24,7 @@ CI in this repo: `zig build test` on Linux and macOS; on Windows only `zig build
 
 ## Versions
 
-Shipped rows are what `glacier.version()` has already printed. 0.7.0 is this release.
+Shipped rows are what `glacier.version()` has already printed. 0.7.1 is this release.
 
 | Number | Name | What is true |
 | --- | --- | --- |
@@ -33,7 +33,7 @@ Shipped rows are what `glacier.version()` has already printed. 0.7.0 is this rel
 | **0.4.x** | Writes through the catalog | `CREATE` / `INSERT` / `CTAS` / `COPY FROM` / `DELETE` / `UPDATE` / `MERGE` / `ALTER ADD COLUMN` / `DROP`. Iceberg snapshots. Native `glacier` registry, Hadoop, REST `commitTable`. |
 | **0.5.x** | Process | `glacier serve`: Iceberg REST (catalog port) and Arrow Flight SQL (query port). Two clients, same warehouse. Not in WASM or the wheel. |
 | **0.6.x** | Streaming | Record batches on Flight `DoGet` and `Result.nextBatch`. `GLACIER_BATCH_ROWS` (default 65536). `glacier_result_arrow` still exports every row. `CREATE TEMP TABLE` lives in the session. A running statement stops on `glacier_cancel`, Ctrl+C in the CLI, or `GLACIER_QUERY_MS`. A query string may hold several statements; the call returns the last result. Local files of one table scan together (`GLACIER_THREADS`). An `INSERT` stores column bounds, and the next snapshot keeps them. `COMPACT TABLE` rewrites live rows into new data files; previous snapshots stay. `EXPIRE SNAPSHOTS` lists snapshots other than the current one, and `REMOVE ORPHAN FILES` lists files those snapshots no longer name. Both are a dry run until `EXECUTE`. Parquet Glacier writes store row-group min and max, and a `WHERE` skips groups that cannot match. `EXPLAIN` prints that plan and how many files the `WHERE` skips, without reading the rows. `s3://`, `gs://`, and `az://` keep several ranges in flight, and the last range goes out in the first wave (`GLACIER_HTTP_CHUNK`, default 4 MiB; `GLACIER_HTTP_WINDOW`, default 4). A subquery may name the outer alias and runs once per outer row. `JOIN … USING` keeps each shared column once. `GROUP BY GROUPING SETS`, `ROLLUP`, and `CUBE` aggregate once per set. `GROUPING(col)` is 0 when the column is in the set and 1 when it was aggregated away. `SHOW NAMESPACES` and `SHOW TABLES` list one level of an `s3://`, `gs://`, or `az://` warehouse. Writes to `s3://` and `gs://` are multipart uploads. `az://` writes are block blobs. `EXPIRE SNAPSHOTS … EXECUTE` and `REMOVE ORPHAN FILES … EXECUTE` publish that metadata and delete the object. `PARTITIONED BY` writes `year`, `month`, `day`, `hour`, `bucket`, and `truncate`, and `COMPACT` keeps that spec. `NATURAL JOIN`, a comma join, `LATERAL`, and `WITH RECURSIVE` are in this SQL. `HAVING` may name the outer alias. `WINDOW name AS` and a `GROUPS` frame are too. A public `--listen` takes `--tls-cert` and `--tls-key`. The one `glacier.wasm` decodes ZSTD. `glacier.api_version()` is **2**. `glacier.version()` prints **0.6.3**. 0.6.2 reads a dictionary page that starts a column when the footer leaves its offset empty. One local Parquet file splits its row groups across `GLACIER_THREADS`. A file with a single flat row group splits that group by row. 0.6.3 keeps integer dictionary keys on `SUM`, a filter, and `GROUP BY`, and links the SSE4.2 and AVX2 decode paths on x86_64. `glacier serve --token` requires `Authorization: Bearer` on the REST port. `GRANT SELECT` or `GRANT ALL ON TABLE t TO bearer` records that privilege on the native catalog. The local session stays the owner. Linux `glacier-ui` is this number. |
-| **0.7** | Edge identity | A client that is not the local session has a name, and the Iceberg REST port and the Flight SQL port treat that name the same way. A public `--flight` takes TLS, and either `--token` or one RS256 JWKS (`--jwt-jwks`, or `--oidc-issuer`). The shared token is the principal `bearer`. A JWT `sub` is a different principal. A token whose `sub` is `bearer` is refused. `GRANT SELECT ON TABLE t TO name FILTER (pred) MASK (col, 'lit')` stores that policy on the native catalog. Client SQL runs on that scan, so `WHERE 1 = 1`, a subquery, `SELECT *`, and an aggregate do not see the raw row or the raw masked column. `FOR SNAPSHOT` still names that snapshot under the policy. A REST load of a table with that policy is HTTP 403, so the data files stay on the query port. `EXPLAIN` of that table prints `scan policy`, without the file count or the policy text. `COMPACT`, `EXPIRE SNAPSHOTS`, `REMOVE ORPHAN FILES`, `DROP`, `ALTER`, `INSERT`, `UPDATE`, `DELETE`, and `MERGE` on that table are refused. File and snapshot lists of a hidden table, or of a table with that policy, are refused. The local session stays the owner. `glacier.version()` prints **0.7.0**. `GRANT` stays on the native Glacier catalog. `glacier.api_version()` stays 2. |
+| **0.7** | Edge identity | A client that is not the local session has a name, and the Iceberg REST port and the Flight SQL port treat that name the same way. A public `--flight` takes TLS, and either `--token` or one RS256 JWKS (`--jwt-jwks`, or `--oidc-issuer`). The shared token is the principal `bearer`. A JWT `sub` is a different principal. A token whose `sub` is `bearer` is refused. `GRANT SELECT ON TABLE t TO name FILTER (pred) MASK (col, 'lit')` stores that policy on the native catalog. Client SQL runs on that scan, so `WHERE 1 = 1`, a subquery, `SELECT *`, and an aggregate do not see the raw row or the raw masked column. `FOR SNAPSHOT` still names that snapshot under the policy. A REST load of a table with that policy is HTTP 403, so the data files stay on the query port. `EXPLAIN` of that table prints `scan policy`, without the file count or the policy text. `COMPACT`, `EXPIRE SNAPSHOTS`, `REMOVE ORPHAN FILES`, `DROP`, `ALTER`, `INSERT`, `UPDATE`, `DELETE`, and `MERGE` on that table are refused. File and snapshot lists of a hidden table, or of a table with that policy, are refused. The local session stays the owner. `glacier.version()` prints **0.7.1**. `GRANT` stays on the native Glacier catalog. `glacier.api_version()` stays 2. |
 
 ---
 
@@ -139,6 +139,20 @@ A client that is not the local session has a name.
 
 ---
 
+## Update v0.7.1
+
+The scan answers more aggregates from the column encoding.
+
+- **Dictionary.** An integer or decimal column stored as a dictionary stays as keys for `SUM`, `MIN`, `MAX`, `AVG`, and `GROUP BY`.
+- **DATE.** A Parquet DATE compares as a day count. `year`, `month`, `day`, `hour`, `minute`, `second`, `EXTRACT`, and `date_trunc` on that column use the day count. `year(0)` stays 1970.
+- **COUNT.** `COUNT` with one comparison, `IN`, `BETWEEN`, or `LIKE` on a text column counts dictionary keys, and `LIKE` reads a plain page in place. A footer min and max that prove the predicate for every row, or for none, answer that `COUNT` without reading the pages.
+- **Text.** `length` and `char_length` count UTF-8 code points. A numeric literal may use scientific form and a leading sign.
+- **Close.** `glacier_close` waits for a query on that database and ignores a second close. An idle accepted socket is shut down instead of aborting the process.
+
+`glacier.api_version()` stays 2. `glacier.version()` is 0.7.1.
+
+---
+
 ## What this tree does
 
 - **SELECT.** `SELECT` (including `SELECT 1` / `SELECT NULL` with no table), `DISTINCT`, `GROUP BY` / `HAVING`, `ORDER BY` (several columns; nulls last on `ASC`), `LIMIT` / `OFFSET`. `GROUP BY` accepts expressions; a select expression that is not a group key uses the first row in the group. `GROUP BY GROUPING SETS ((a), (a, b), ())` runs one aggregation per set. A column left out of a set is null, and `()` is the total. `ROLLUP (a, b)` expands to `(a, b)`, `(a)`, `()`. `CUBE (a, b)` expands to every subset. `GROUPING(col)` is 0 in a set that names the column and 1 in a set that does not. A window may follow the sets. `WINDOW name AS (…)` names a spec for `OVER name`. `GROUPS` counts peer groups. `EXPLAIN` prints the plan of the statement that follows (the scan mode and how many files a `WHERE` would skip) and does not run it.
@@ -147,7 +161,7 @@ A client that is not the local session has a name.
 - **JOIN.** `INNER` / `LEFT` / `RIGHT` / `FULL JOIN … ON` (equalities, including `AND` of equalities), `USING (cols)`, and `NATURAL JOIN`. A comma between two tables is an inner join with no keys, filtered by `WHERE`. `USING` and `NATURAL` keep each shared column once: the shared names come first, then the other columns of the left input, then the other columns of the right input. A row that matches on one side only takes that side's value. Null keys do not match. LEFT keeps every left row. `COUNT(*)` after a JOIN counts matches from key frequencies; it does not build the joined rows. `WHERE`, `GROUP BY`, `COUNT(col)`, and other aggregates still join first.
 - **Aggregates.** `COUNT` / `SUM` / `AVG` / `MIN` / `MAX` (`COUNT(*)` counts every row; the others skip nulls), `COUNT` / `SUM` / `AVG` / `MIN` / `MAX(DISTINCT col)`.
 - **Window.** `COUNT` / `SUM` / `AVG` / `MIN` / `MAX` / `ROW_NUMBER` / `RANK` / `DENSE_RANK` / `LAG` / `LEAD` with `OVER ([PARTITION BY …] [ORDER BY …] [ROWS|RANGE …])`. Frames: `UNBOUNDED PRECEDING` / `FOLLOWING`, `CURRENT ROW`, `N PRECEDING` / `FOLLOWING`. `GROUPS` counts peer groups. `RANGE` offsets need a single numeric `ORDER BY`. `WINDOW name AS (…)` names a spec for `OVER name`. Window after `GROUP BY` is allowed.
-- **Scalars.** `abs`, `round`, `cast`, `coalesce`, `lower` / `upper` (ASCII), `length` / `char_length` (byte length), `trim` / `ltrim` / `rtrim` (ASCII space / tab / CR / LF), `replace` (all occurrences; empty search leaves the string unchanged), `substr` / `substring` (1-based), `concat`, `left` / `right`, `starts_with` / `ends_with` / `contains`, `strpos` / `instr` (1-based, 0 if missing), `date_trunc` (timestamp as epoch microseconds; units `year` / `month` / `day` / `hour` / `minute` / `second`), `extract` / `year` / `month` / `day` / `hour` / `minute` / `second` (`EXTRACT(HOUR FROM ts)` or `hour(ts)`), `ceil` / `ceiling` / `floor` / `sign`, `greatest` / `least` (skip nulls; all-null is null), `CASE WHEN … THEN … ELSE … END`.
+- **Scalars.** `abs`, `round`, `cast`, `coalesce`, `lower` / `upper` (ASCII), `length` / `char_length` (UTF-8 code points), `trim` / `ltrim` / `rtrim` (ASCII space / tab / CR / LF), `replace` (all occurrences; empty search leaves the string unchanged), `substr` / `substring` (1-based), `concat`, `left` / `right`, `starts_with` / `ends_with` / `contains`, `strpos` / `instr` (1-based, 0 if missing), `date_trunc` (timestamp as epoch microseconds; units `year` / `month` / `day` / `hour` / `minute` / `second`), `extract` / `year` / `month` / `day` / `hour` / `minute` / `second` (`EXTRACT(HOUR FROM ts)` or `hour(ts)`), `ceil` / `ceiling` / `floor` / `sign`, `greatest` / `least` (skip nulls; all-null is null), `CASE WHEN … THEN … ELSE … END`.
 - **COPY TO / FROM.** `COPY TO` writes a native `.glacier` file you can open again. `COPY t FROM 'file.parquet'` (also `.avro`, `.glacier`, `s3://`, `gs://`, `az://`) scans the source and commits Iceberg data files through the catalog. It does not register the external file.
 - **Formats.** Parquet (Snappy, GZIP, LZ4, ZSTD), Avro (null / deflate / snappy), Iceberg (`metadata.json` + Avro manifests). Optional Parquet columns are real SQL nulls. A LIST of primitives is utf8 (`[1, 2, 3]`, `["a"]`). Flat STRUCT leaves are ordinary columns. Maps and nested lists (`max_rep_level > 1`) are rejected.
 - **Iceberg scan.** Prune uses column bounds and partition values (`identity`, `bucket[N]`, `year` / `month` / `day` / `hour`, `truncate[W]`, `void`; unknown transform is still rejected). Position and equality deletes (`content` 1 / 2) are applied on scan. `DELETE FROM t WHERE …` writes equality deletes through the catalog. `UPDATE` and `MERGE` commit one snapshot with equality deletes and new data files. Snapshot `schema-id` may differ from `current-schema-id` (promote int32 to int64 and float32 to float64; incompatible types error; new optional columns are null). Time travel: `FROM t FOR SNAPSHOT id` / `FOR SNAPSHOT AS OF id` / `FOR TIMESTAMP AS OF epoch_ms` (latest snapshot with `timestamp-ms <=` that value).
@@ -294,7 +308,7 @@ cd bindings/rust && cargo test
 
 **1.0:** a Windows test suite in CI, or this release says it is a Linux base. Windows CI today compiles and does not run the suite. `pg_glacier` and `ha_glacier` keep their own number.
 
-`glacier.version()` is `0.7.0`. `glacier.api_version()` stays 2. A file path remains the one-catalog shortcut. Issues and CI live in this repo.
+`glacier.version()` is `0.7.1`. `glacier.api_version()` stays 2. A file path remains the one-catalog shortcut. Issues and CI live in this repo.
 
 ---
 

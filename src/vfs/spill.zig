@@ -16,7 +16,35 @@ pub const default_cap: usize = 256 * 1024 * 1024;
 
 pub var debug_files_written: usize = 0;
 
-var dir_seq: std.atomic.Value(u32) = .init(0);
+fn ownPrivate(path: []const u8) bool {
+    if (comptime @import("builtin").os.tag == .windows or @import("builtin").cpu.arch == .wasm32) return true;
+    const z = std.heap.page_allocator.dupeZ(u8, path) catch return false;
+    defer std.heap.page_allocator.free(z);
+    var stx: std.os.linux.Statx = std.mem.zeroes(std.os.linux.Statx);
+    const rc = std.os.linux.statx(
+        std.os.linux.AT.FDCWD,
+        z,
+        std.os.linux.AT.SYMLINK_NOFOLLOW,
+        .{ .UID = true, .TYPE = true },
+        &stx,
+    );
+    if (@as(isize, @bitCast(rc)) < 0) return false;
+    if ((stx.mode & 0o170000) != 0o040000) return false;
+    if (stx.uid != std.c.getuid()) return false;
+    return std.c.chmod(z, 0o700) == 0;
+}
+
+fn randomHex(out: *[32]u8) bool {
+    if (comptime @import("builtin").cpu.arch == .wasm32) return false;
+    var raw: [16]u8 = undefined;
+    if (std.c.getrandom(&raw, raw.len, 0) != @as(isize, raw.len)) return false;
+    const hex = "0123456789abcdef";
+    for (raw, 0..) |b, i| {
+        out[i * 2] = hex[b >> 4];
+        out[i * 2 + 1] = hex[b & 0xf];
+    }
+    return true;
+}
 
 pub fn memoryCap() usize {
     if (comptime @import("builtin").cpu.arch == .wasm32) return default_cap;
@@ -58,10 +86,19 @@ pub const Dir = struct {
         const root = try std.fs.path.join(gpa, &.{ cache.tempRoot(), "spill" });
         defer gpa.free(root);
         try std.Io.Dir.cwd().createDirPath(io, root);
-        const n = dir_seq.fetchAdd(1, .monotonic);
-        const pid: u32 = if (comptime @import("builtin").cpu.arch == .wasm32) 1 else @intCast(std.c.getpid());
-        const path = try std.fmt.allocPrint(gpa, "{s}/{d}-{d}", .{ root, pid, n });
+        if (!ownPrivate(root)) return error.AccessDenied;
+        var hex: [32]u8 = undefined;
+        const name: []const u8 = if (comptime @import("builtin").cpu.arch == .wasm32) "wasm" else blk: {
+            if (!randomHex(&hex)) return error.AccessDenied;
+            break :blk &hex;
+        };
+        const path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ root, name });
+        errdefer gpa.free(path);
         try std.Io.Dir.cwd().createDirPath(io, path);
+        if (!ownPrivate(path)) {
+            std.Io.Dir.cwd().deleteTree(io, path) catch {};
+            return error.AccessDenied;
+        }
         return .{ .gpa = gpa, .io = io, .path = path };
     }
 
@@ -82,6 +119,7 @@ pub const ColMeta = struct {
     data_type: DataType,
     decimal_precision: i32 = 0,
     decimal_scale: i32 = 0,
+    logical_date: bool = false,
 };
 
 pub const Cell = struct {
@@ -106,7 +144,7 @@ pub const RunWriter = struct {
     n_cols: u32,
 
     pub fn create(io: std.Io, path: []const u8, schema: Batch) !RunWriter {
-        const file = try std.Io.Dir.cwd().createFile(io, path, .{ .read = true });
+        const file = try std.Io.Dir.cwd().createFile(io, path, .{ .read = true, .exclusive = true });
         errdefer file.close(io);
         var self: RunWriter = .{
             .file = file,
@@ -123,6 +161,7 @@ pub const RunWriter = struct {
             try self.writeU8(@intFromEnum(col.data_type));
             try self.writeI32(col.decimal_precision);
             try self.writeI32(col.decimal_scale);
+            try self.writeU8(if (col.logical_date) 1 else 0);
         }
         debug_files_written += 1;
         return self;
@@ -248,23 +287,28 @@ pub const Cursor = struct {
         try self.readExact(&mag);
         if (!std.mem.eql(u8, &mag, magic)) return error.InvalidSpillFile;
         const n_cols = try self.readU32();
+        if (n_cols == 0 or n_cols > 4096) return error.InvalidSpillFile;
         self.n_rows = try self.readU64();
+        if (self.n_rows > (1 << 28)) return error.InvalidSpillFile;
         self.remaining = self.n_rows;
         self.cols = try allocator.alloc(ColMeta, n_cols);
         errdefer allocator.free(self.cols);
         for (self.cols) |*col| {
             const nlen = try self.readU32();
+            if (nlen == 0 or nlen > 1024) return error.InvalidSpillFile;
             const name = try allocator.alloc(u8, nlen);
             try self.readExact(name);
             const tag = try self.readU8();
             const dt = std.enums.fromInt(DataType, tag) orelse return error.InvalidSpillFile;
             const prec = try self.readI32();
             const scale = try self.readI32();
+            const date_flag = try self.readU8();
             col.* = .{
                 .name = name,
                 .data_type = dt,
                 .decimal_precision = prec,
                 .decimal_scale = scale,
+                .logical_date = date_flag != 0,
             };
         }
         self.cells = try allocator.alloc(Cell, n_cols);
@@ -309,6 +353,7 @@ pub const Cursor = struct {
             .float64 => cell.f64 = @bitCast(try self.readU64()),
             .utf8 => {
                 const n = try self.readU32();
+                if (n > (16 << 20)) return error.InvalidSpillFile;
                 const start = self.scratch.items.len;
                 try self.scratch.resize(self.allocator, start + n);
                 if (n > 0) try self.readExact(self.scratch.items[start..][0..n]);
@@ -403,6 +448,7 @@ pub const Grow = struct {
                 .data_type = col.data_type,
                 .decimal_precision = col.decimal_precision,
                 .decimal_scale = col.decimal_scale,
+                .logical_date = col.logical_date,
             };
         }
         return init(allocator, metas);
@@ -433,6 +479,7 @@ pub const Grow = struct {
                 .len = self.len,
                 .decimal_precision = gc.meta.decimal_precision,
                 .decimal_scale = gc.meta.decimal_scale,
+                .logical_date = gc.meta.logical_date,
             };
             switch (gc.meta.data_type) {
                 .boolean => out.bools = try gc.bools.toOwnedSlice(self.allocator),

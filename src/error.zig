@@ -71,7 +71,8 @@ pub fn staticMessage(err: anyerror) []const u8 {
         error.UnexpectedEof => "unexpected end of SQL",
         error.InvalidNumber => "invalid number",
         error.UnsupportedSql => "this SQL feature is not supported",
-        error.UnsupportedJoin => "JOIN is not supported",
+        error.UnsupportedJoin => "JOIN needs ON or USING",
+        error.Overflow => "integer overflow",
         error.TableNotFound => "table not found",
         error.ColumnNotFound => "column not found",
         error.AmbiguousColumn => "column name is ambiguous",
@@ -103,7 +104,7 @@ pub fn staticMessage(err: anyerror) []const u8 {
         error.GrantPrincipal => "GRANT needs a principal",
         error.QueryCanceled => "query canceled",
         error.TlsRequired => "public bind needs TLS",
-        error.TokenRequired => "public Flight bind needs a token or JWKS",
+        error.TokenRequired => "public bind needs a token or JWKS",
         error.ObjectPutFailed => "failed to PUT object",
         error.OauthFailed => "OAuth token request failed",
         error.InvalidHeader => "invalid HTTP header",
@@ -123,7 +124,7 @@ pub fn staticMessage(err: anyerror) []const u8 {
 test "JOIN maps to a message, not the error name" {
     const ge = GlacierError.fromZig(error.UnsupportedJoin);
     try std.testing.expectEqual(Code.unsupported_join, ge.code);
-    try std.testing.expectEqualStrings("JOIN is not supported", ge.message);
+    try std.testing.expectEqualStrings("JOIN needs ON or USING", ge.message);
     try std.testing.expect(std.mem.indexOf(u8, ge.message, "UnsupportedJoin") == null);
 }
 

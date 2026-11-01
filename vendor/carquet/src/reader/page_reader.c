@@ -482,7 +482,7 @@ static carquet_status_t ensure_decoded_page_buffers(
     size_t value_size,
     carquet_error_t* error) {
 
-    bool need_def_levels = reader->max_def_level > 0;
+    bool need_def_levels = reader->max_def_level > 0 && !reader->all_present;
     bool need_rep_levels = reader->max_rep_level > 0;
     size_t values_buffer_size = 0;
 
@@ -664,6 +664,43 @@ static carquet_status_t decode_v1_level_section(
     if (status != CARQUET_OK) {
         CARQUET_SET_ERROR(error, status, "Failed to decode RLE levels");
         return status;
+    }
+    *ptr += sz;
+    *remaining -= sz;
+    return CARQUET_OK;
+}
+
+/* Advance past a V1 level section without writing the level array. */
+static carquet_status_t skip_v1_level_section(
+    const uint8_t** ptr,
+    size_t* remaining,
+    carquet_encoding_t level_encoding,
+    int bit_width,
+    int32_t num_values,
+    carquet_error_t* error) {
+
+    if (level_encoding == CARQUET_ENCODING_BIT_PACKED) {
+        size_t needed = bit_width <= 0 ? 0
+            : ((size_t)num_values * (size_t)bit_width + 7) / 8;
+        if (needed > *remaining) {
+            CARQUET_SET_ERROR(error, CARQUET_ERROR_DECODE, "Truncated levels");
+            return CARQUET_ERROR_DECODE;
+        }
+        *ptr += needed;
+        *remaining -= needed;
+        return CARQUET_OK;
+    }
+
+    if (*remaining < 4) {
+        CARQUET_SET_ERROR(error, CARQUET_ERROR_DECODE, "Truncated levels");
+        return CARQUET_ERROR_DECODE;
+    }
+    uint32_t sz = carquet_read_u32_le(*ptr);
+    *ptr += 4;
+    *remaining -= 4;
+    if (sz > *remaining) {
+        CARQUET_SET_ERROR(error, CARQUET_ERROR_DECODE, "Invalid level size");
+        return CARQUET_ERROR_DECODE;
     }
     *ptr += sz;
     *remaining -= sz;
@@ -997,6 +1034,148 @@ static carquet_status_t decode_phase3_values(
  * ============================================================================
  */
 
+/* 1 when this page was counted into reader->sum_counts, 0 to keep indices, -1 on error. */
+/* 1: this page was summed into the group slots. 0: no pair is active.
+ * -1: the index stream does not match the key vector. */
+static int scatter_dictionary_page(
+    carquet_column_reader_t* reader,
+    const uint8_t* ptr,
+    size_t remaining,
+    int bit_width,
+    int32_t encoded_count,
+    carquet_error_t* error) {
+
+    carquet_pair_sum_t* pair = reader->pair;
+    if (!pair || !pair->active) return 0;
+    if (pair->failed) return -1;
+    if (reader->type != CARQUET_PHYSICAL_FLOAT && reader->type != CARQUET_PHYSICAL_DOUBLE) {
+        pair->failed = 1;
+        CARQUET_SET_ERROR(error, CARQUET_ERROR_DECODE, "Grouped scatter needs a float dictionary");
+        return -1;
+    }
+    if (!reader->dictionary_data || reader->dictionary_count <= 0) {
+        pair->failed = 1;
+        CARQUET_SET_ERROR(error, CARQUET_ERROR_DECODE, "Grouped scatter has no dictionary");
+        return -1;
+    }
+    if (encoded_count == 0) return 1;
+    if (encoded_count < 0 || pair->key_n - pair->row < (int64_t)encoded_count) {
+        pair->failed = 1;
+        CARQUET_SET_ERROR(error, CARQUET_ERROR_DECODE, "Grouped scatter key vector is short");
+        return -1;
+    }
+    int width = reader->type == CARQUET_PHYSICAL_FLOAT ? 4 : 8;
+    int64_t decoded = carquet_rle_scatter_f64(
+        ptr, remaining, bit_width,
+        pair->keys + pair->row,
+        reader->dictionary_data, reader->dictionary_count, width,
+        pair->sums, pair->counts, pair->nslots,
+        encoded_count);
+    if (decoded != encoded_count) {
+        pair->failed = 1;
+        CARQUET_SET_ERROR(error, CARQUET_ERROR_DECODE, "Failed to scatter dictionary indices");
+        return -1;
+    }
+    pair->row += encoded_count;
+    return 1;
+}
+
+static int sum_dictionary_page(
+    carquet_column_reader_t* reader,
+    const uint8_t* ptr,
+    size_t remaining,
+    int bit_width,
+    int32_t encoded_count,
+    carquet_error_t* error) {
+
+    if (!reader->sum_dictionary || reader->dictionary_count <= 0 ||
+        reader->dictionary_count > (1 << 20)) {
+        return 0;
+    }
+    if (reader->sum_cap < reader->dictionary_count) {
+        uint32_t* grown = carquet_mem_realloc(
+            reader->sum_counts,
+            (size_t)reader->dictionary_count * sizeof(uint32_t));
+        if (!grown) return 0;
+        reader->sum_counts = grown;
+        reader->sum_cap = reader->dictionary_count;
+    }
+    if (!reader->sum_active) {
+        memset(reader->sum_counts, 0, (size_t)reader->dictionary_count * sizeof(uint32_t));
+    }
+    int64_t decoded = carquet_rle_count_all(
+        ptr, remaining, bit_width, reader->sum_counts,
+        reader->dictionary_count, encoded_count);
+    if (decoded != encoded_count) {
+        CARQUET_SET_ERROR(error, CARQUET_ERROR_DECODE, "Failed to count dictionary indices");
+        return -1;
+    }
+    reader->sum_active = true;
+    return 1;
+}
+
+/* 1: PLAIN byte arrays were copied into reader->plain_blob.
+ * 0: this page is not a dense byte-array page on the sum path.
+ * -1: the page is truncated. */
+static int append_plain_byte_arrays(
+    carquet_column_reader_t* reader,
+    const uint8_t* ptr,
+    size_t remaining,
+    int32_t count) {
+
+    if (!reader->sum_dictionary || reader->type != CARQUET_PHYSICAL_BYTE_ARRAY) return 0;
+    if (reader->max_rep_level != 0) return 0;
+    if (!reader->all_present && reader->max_def_level > 0) return 0;
+    if (count < 0) return -1;
+
+    if (reader->plain_page_fn) {
+        const uint8_t* p = ptr;
+        size_t left = remaining;
+        for (int32_t i = 0; i < count; i++) {
+            if (left < 4) return -1;
+            uint32_t len = carquet_read_u32_le(p);
+            size_t entry = (size_t)4 + (size_t)len;
+            if (left < entry) return -1;
+            p += entry;
+            left -= entry;
+        }
+        reader->plain_page_fn(ptr, (size_t)(p - ptr), count, reader->plain_page_ctx);
+        reader->plain_rows += count;
+        return 1;
+    }
+
+    size_t need = reader->plain_blob_len;
+    const uint8_t* p = ptr;
+    size_t left = remaining;
+    for (int32_t i = 0; i < count; i++) {
+        if (left < 4) return -1;
+        uint32_t len = carquet_read_u32_le(p);
+        size_t entry = (size_t)4 + (size_t)len;
+        if (left < entry) return -1;
+        if (need > SIZE_MAX - entry) return -1;
+        need += entry;
+        p += entry;
+        left -= entry;
+    }
+    if (need > reader->plain_blob_cap) {
+        size_t cap = reader->plain_blob_cap ? reader->plain_blob_cap : 4096;
+        while (cap < need) {
+            if (cap > SIZE_MAX / 2) return -1;
+            cap *= 2;
+        }
+        uint8_t* grown = carquet_mem_realloc(reader->plain_blob, cap);
+        if (!grown) return -1;
+        reader->plain_blob = grown;
+        reader->plain_blob_cap = cap;
+    }
+    if (need > reader->plain_blob_len) {
+        memcpy(reader->plain_blob + reader->plain_blob_len, ptr, need - reader->plain_blob_len);
+        reader->plain_blob_len = need;
+    }
+    reader->plain_rows += count;
+    return 1;
+}
+
 carquet_status_t carquet_read_data_page_v1(
     carquet_column_reader_t* reader,
     const uint8_t* page_data,
@@ -1030,8 +1209,15 @@ carquet_status_t carquet_read_data_page_v1(
         memset(rep_levels, 0, num_values * sizeof(int16_t));
     }
 
-    /* Decode definition levels if needed */
-    if (reader->max_def_level > 0 && def_levels) {
+    /* Decode definition levels if needed. A chunk with null_count 0 keeps
+     * every value, so the level bytes are skipped and the values stay dense. */
+    if (reader->max_def_level > 0 && reader->all_present) {
+        int bit_width = bit_width_for_max(reader->max_def_level);
+        carquet_status_t status = skip_v1_level_section(
+            &ptr, &remaining, header->definition_level_encoding,
+            bit_width, num_values, error);
+        if (status != CARQUET_OK) return status;
+    } else if (reader->max_def_level > 0 && def_levels) {
         int bit_width = bit_width_for_max(reader->max_def_level);
         carquet_status_t status = decode_v1_level_section(
             &ptr, &remaining, header->definition_level_encoding,
@@ -1046,7 +1232,7 @@ carquet_status_t carquet_read_data_page_v1(
 
     /* Count non-null values */
     int32_t non_null_count = num_values;
-    if (def_levels && reader->max_def_level > 0) {
+    if (def_levels && reader->max_def_level > 0 && !reader->all_present) {
         non_null_count = (int32_t)carquet_dispatch_count_non_nulls(
             def_levels, num_values, reader->max_def_level);
     }
@@ -1063,10 +1249,21 @@ carquet_status_t carquet_read_data_page_v1(
              * values (e.g. 16-byte carquet_byte_array_t for BYTE_ARRAY) into that
              * narrow buffer, overrunning the heap. Reject rather than corrupt. */
             if (reader->preserve_dictionary) {
-                CARQUET_SET_ERROR(error, CARQUET_ERROR_INVALID_ENCODING,
-                    "Cannot preserve dictionary: column chunk falls back to PLAIN "
-                    "encoding mid-chunk (mixed encodings)");
-                return CARQUET_ERROR_INVALID_ENCODING;
+                int stashed = 0;
+                if (num_values == header->num_values && non_null_count == num_values) {
+                    stashed = append_plain_byte_arrays(reader, ptr, remaining, non_null_count);
+                }
+                if (stashed < 0) {
+                    CARQUET_SET_ERROR(error, CARQUET_ERROR_DECODE, "Truncated plain byte array page");
+                    return CARQUET_ERROR_DECODE;
+                }
+                if (stashed == 0) {
+                    CARQUET_SET_ERROR(error, CARQUET_ERROR_INVALID_ENCODING,
+                        "Cannot preserve dictionary: column chunk falls back to PLAIN "
+                        "encoding mid-chunk (mixed encodings)");
+                    return CARQUET_ERROR_INVALID_ENCODING;
+                }
+                break;
             }
             {
                 int64_t bytes = carquet_decode_plain(
@@ -1098,14 +1295,25 @@ carquet_status_t carquet_read_data_page_v1(
 
                 int32_t encoded_count = non_null_count;
 
-                /* Dictionary preservation: decode indices directly into output */
+                /* Dictionary preservation: decode indices directly into output.
+                 * A sum of a small dictionary counts indices here and skips that write. */
                 if (reader->preserve_dictionary) {
-                    uint32_t* out_indices = (uint32_t*)values;
-                    int64_t decoded = carquet_rle_decode_all(
-                        ptr, remaining, bit_width, out_indices, encoded_count);
-                    if (decoded < 0) {
-                        CARQUET_SET_ERROR(error, CARQUET_ERROR_DECODE, "Failed to decode dictionary indices");
-                        return CARQUET_ERROR_DECODE;
+                    int scattered = scatter_dictionary_page(
+                        reader, ptr, remaining, bit_width, encoded_count, error);
+                    if (scattered < 0) return CARQUET_ERROR_DECODE;
+                    if (scattered == 0) {
+                        int summed = sum_dictionary_page(
+                            reader, ptr, remaining, bit_width, encoded_count, error);
+                        if (summed < 0) return CARQUET_ERROR_DECODE;
+                        if (summed == 0) {
+                            uint32_t* out_indices = (uint32_t*)values;
+                            int64_t decoded = carquet_rle_decode_all(
+                                ptr, remaining, bit_width, out_indices, encoded_count);
+                            if (decoded < 0) {
+                                CARQUET_SET_ERROR(error, CARQUET_ERROR_DECODE, "Failed to decode dictionary indices");
+                                return CARQUET_ERROR_DECODE;
+                            }
+                        }
                     }
                     break;
                 }
@@ -1377,7 +1585,7 @@ carquet_status_t carquet_read_data_page_v2(
     }
 
     /* V2: Definition levels come second, with known byte length (no length prefix) */
-    if (reader->max_def_level > 0 && def_levels) {
+    if (reader->max_def_level > 0 && def_levels && !reader->all_present) {
         int32_t def_bytes = header->definition_levels_byte_length;
         if (def_bytes < 0 || (size_t)def_bytes > remaining) {
             CARQUET_SET_ERROR(error, CARQUET_ERROR_DECODE, "Invalid V2 def level size");
@@ -1418,7 +1626,7 @@ carquet_status_t carquet_read_data_page_v2(
 
     /* Count non-null values */
     int32_t non_null_count = num_values;
-    if (def_levels && reader->max_def_level > 0) {
+    if (def_levels && reader->max_def_level > 0 && !reader->all_present) {
         non_null_count = (int32_t)carquet_dispatch_count_non_nulls(
             def_levels, num_values, reader->max_def_level);
     }
@@ -1435,10 +1643,21 @@ carquet_status_t carquet_read_data_page_v2(
              * values (e.g. 16-byte carquet_byte_array_t for BYTE_ARRAY) into that
              * narrow buffer, overrunning the heap. Reject rather than corrupt. */
             if (reader->preserve_dictionary) {
-                CARQUET_SET_ERROR(error, CARQUET_ERROR_INVALID_ENCODING,
-                    "Cannot preserve dictionary: column chunk falls back to PLAIN "
-                    "encoding mid-chunk (mixed encodings)");
-                return CARQUET_ERROR_INVALID_ENCODING;
+                int stashed = 0;
+                if (num_values == header->num_values && non_null_count == num_values) {
+                    stashed = append_plain_byte_arrays(reader, ptr, remaining, non_null_count);
+                }
+                if (stashed < 0) {
+                    CARQUET_SET_ERROR(error, CARQUET_ERROR_DECODE, "Truncated plain byte array page");
+                    return CARQUET_ERROR_DECODE;
+                }
+                if (stashed == 0) {
+                    CARQUET_SET_ERROR(error, CARQUET_ERROR_INVALID_ENCODING,
+                        "Cannot preserve dictionary: column chunk falls back to PLAIN "
+                        "encoding mid-chunk (mixed encodings)");
+                    return CARQUET_ERROR_INVALID_ENCODING;
+                }
+                break;
             }
             {
                 int64_t bytes = carquet_decode_plain(
@@ -1469,14 +1688,25 @@ carquet_status_t carquet_read_data_page_v2(
                 remaining--;
                 int32_t encoded_count = non_null_count;
 
-                /* Dictionary preservation: decode indices directly into output */
+                /* Dictionary preservation: decode indices directly into output.
+                 * A sum of a small dictionary counts indices here and skips that write. */
                 if (reader->preserve_dictionary) {
-                    uint32_t* out_indices = (uint32_t*)values;
-                    int64_t decoded = carquet_rle_decode_all(
-                        ptr, remaining, bit_width, out_indices, encoded_count);
-                    if (decoded < 0) {
-                        CARQUET_SET_ERROR(error, CARQUET_ERROR_DECODE, "Failed to decode dictionary indices");
-                        return CARQUET_ERROR_DECODE;
+                    int scattered = scatter_dictionary_page(
+                        reader, ptr, remaining, bit_width, encoded_count, error);
+                    if (scattered < 0) return CARQUET_ERROR_DECODE;
+                    if (scattered == 0) {
+                        int summed = sum_dictionary_page(
+                            reader, ptr, remaining, bit_width, encoded_count, error);
+                        if (summed < 0) return CARQUET_ERROR_DECODE;
+                        if (summed == 0) {
+                            uint32_t* out_indices = (uint32_t*)values;
+                            int64_t decoded = carquet_rle_decode_all(
+                                ptr, remaining, bit_width, out_indices, encoded_count);
+                            if (decoded < 0) {
+                                CARQUET_SET_ERROR(error, CARQUET_ERROR_DECODE, "Failed to decode dictionary indices");
+                                return CARQUET_ERROR_DECODE;
+                            }
+                        }
                     }
                     break;
                 }
@@ -2127,6 +2357,104 @@ static carquet_status_t load_dictionary_page_fread(
  * ============================================================================
  */
 
+/* 1 when the plain values are viewed in place, 0 to keep decoding, -1 on a bad page. */
+static int adopt_all_present_plain_view(
+    carquet_column_reader_t* reader,
+    bool is_v2,
+    const parquet_page_header_t* header,
+    carquet_encoding_t encoding,
+    int32_t num_values,
+    size_t value_size,
+    const uint8_t* page_data,
+    size_t page_size,
+    int32_t header_size,
+    int32_t compressed_size,
+    carquet_error_t* error) {
+
+    if (!reader->all_present || reader->max_rep_level != 0 || reader->preserve_dictionary) return 0;
+    if (encoding != CARQUET_ENCODING_PLAIN || num_values < 0 || value_size == 0) return 0;
+#if !CARQUET_LITTLE_ENDIAN
+    (void)is_v2;
+    (void)header;
+    (void)page_data;
+    (void)page_size;
+    (void)header_size;
+    (void)compressed_size;
+    (void)error;
+    return 0;
+#else
+    switch (reader->type) {
+        case CARQUET_PHYSICAL_INT32:
+        case CARQUET_PHYSICAL_INT64:
+        case CARQUET_PHYSICAL_INT96:
+        case CARQUET_PHYSICAL_FLOAT:
+        case CARQUET_PHYSICAL_DOUBLE:
+            break;
+        case CARQUET_PHYSICAL_FIXED_LEN_BYTE_ARRAY:
+            if (reader->type_length <= 0) return 0;
+            break;
+        default:
+            return 0;
+    }
+
+    const uint8_t* p = page_data;
+    size_t rem = page_size;
+    if (is_v2) {
+        const parquet_data_page_header_v2_t* v2 = &header->data_page_header_v2;
+        int64_t skip = (int64_t)v2->repetition_levels_byte_length +
+                       (int64_t)v2->definition_levels_byte_length;
+        if (skip < 0 || (size_t)skip > rem) {
+            CARQUET_SET_ERROR(error, CARQUET_ERROR_DECODE, "Invalid V2 level size");
+            return -1;
+        }
+        p += (size_t)skip;
+        rem -= (size_t)skip;
+    } else if (reader->max_def_level > 0) {
+        carquet_status_t st = skip_v1_level_section(
+            &p, &rem, header->data_page_header.definition_level_encoding,
+            bit_width_for_max(reader->max_def_level), num_values, error);
+        if (st != CARQUET_OK) return -1;
+    }
+
+    size_t need = 0;
+    if (!checked_mul_size(value_size, (size_t)num_values, &need) || rem < need) {
+        CARQUET_SET_ERROR(error, CARQUET_ERROR_DECODE, "Truncated PLAIN page payload");
+        return -1;
+    }
+
+    if (reader->decoded_ownership == CARQUET_DATA_OWNED) {
+        carquet_mem_free(reader->decoded_values);
+    }
+    reader->decoded_values = (uint8_t*)p;
+    reader->decoded_ownership = CARQUET_DATA_VIEW;
+    reader->decoded_capacity = 0;
+    release_decoded_level_buffers(reader);
+    reader->page_loaded = true;
+    reader->page_num_values = num_values;
+    reader->page_values_read = 0;
+    reader->page_header_size = header_size;
+    reader->page_compressed_size = compressed_size;
+    return 1;
+#endif
+}
+
+carquet_status_t carquet_column_load_dictionary(
+    carquet_column_reader_t* reader,
+    carquet_error_t* error) {
+
+    if (!reader || !reader->col_meta || !reader->file_reader) {
+        CARQUET_SET_ERROR(error, CARQUET_ERROR_INVALID_ARGUMENT, "NULL argument");
+        return CARQUET_ERROR_INVALID_ARGUMENT;
+    }
+    if (reader->has_dictionary) return CARQUET_OK;
+    if (!reader->col_meta->has_dictionary_page_offset) {
+        CARQUET_SET_ERROR(error, CARQUET_ERROR_INVALID_PAGE, "Column chunk has no dictionary page");
+        return CARQUET_ERROR_INVALID_PAGE;
+    }
+    if (reader->file_reader->mmap_data) return load_dictionary_page_mmap(reader, error);
+    return load_dictionary_page_fread(reader, error);
+}
+
 static carquet_status_t load_next_page_mmap(
     carquet_column_reader_t* reader,
     carquet_error_t* error) {
@@ -2290,6 +2618,14 @@ static carquet_status_t load_next_page_mmap(
         return status;
     }
 
+    {
+        int viewed = adopt_all_present_plain_view(
+            reader, is_v2, &page_header, page_encoding, num_values, value_size,
+            page_data, page_size, (int32_t)header_size, page_header.compressed_page_size, error);
+        if (viewed < 0) return CARQUET_ERROR_DECODE;
+        if (viewed > 0) return CARQUET_OK;
+    }
+
     if (!is_v2 && page_values_can_be_viewed_directly(reader, page_encoding)) {
         size_t required_bytes = 0;
         if (!checked_mul_size(value_size, (size_t)num_values, &required_bytes)) {
@@ -2350,7 +2686,8 @@ static carquet_status_t load_next_page_mmap(
      * The decompression buffer is reused across pages, AND a single batch read
      * may span multiple pages, so every page must be retained until the batch
      * is consumed (list is flushed on row-group reset / reader close). */
-    if (used_decompress_buffer && reader->type == CARQUET_PHYSICAL_BYTE_ARRAY &&
+    if (used_decompress_buffer && !reader->preserve_dictionary &&
+        reader->type == CARQUET_PHYSICAL_BYTE_ARRAY &&
         (page_encoding == CARQUET_ENCODING_PLAIN ||
          page_encoding == CARQUET_ENCODING_DELTA_LENGTH_BYTE_ARRAY)) {
         uint8_t* retained = carquet_column_retain_page(reader, page_data, page_size);
@@ -2494,6 +2831,14 @@ static carquet_status_t load_next_page_fread(
         return status;
     }
 
+    {
+        int viewed = adopt_all_present_plain_view(
+            reader, is_v2, &page_header, page_encoding, num_values, value_size,
+            page_data, page_size, (int32_t)header_size, page_header.compressed_page_size, error);
+        if (viewed < 0) return CARQUET_ERROR_DECODE;
+        if (viewed > 0) return CARQUET_OK;
+    }
+
     if (!is_v2 && page_values_can_be_viewed_directly(reader, page_encoding)) {
         size_t required_bytes = 0;
         if (!checked_mul_size(value_size, (size_t)num_values, &required_bytes)) {
@@ -2552,7 +2897,8 @@ static carquet_status_t load_next_page_fread(
      * have .data pointers into the page data buffer. Retain every page buffer
      * so those pointers stay valid across page boundaries within a batch;
      * the retention list is flushed on row-group reset / reader close. */
-    bool retain = (reader->type == CARQUET_PHYSICAL_BYTE_ARRAY &&
+    bool retain = (!reader->preserve_dictionary &&
+                   reader->type == CARQUET_PHYSICAL_BYTE_ARRAY &&
                    (page_encoding == CARQUET_ENCODING_PLAIN ||
                     page_encoding == CARQUET_ENCODING_DELTA_LENGTH_BYTE_ARRAY));
 
@@ -2916,7 +3262,7 @@ carquet_status_t carquet_read_next_page(
     int64_t* values_read,
     carquet_error_t* error) {
 
-    if (!reader || !values || !values_read) {
+    if (!reader || !values_read || (!values && !(reader->pair && reader->pair->active))) {
         CARQUET_SET_ERROR(error, CARQUET_ERROR_INVALID_ARGUMENT, "NULL argument");
         return CARQUET_ERROR_INVALID_ARGUMENT;
     }
@@ -2964,13 +3310,18 @@ carquet_status_t carquet_read_next_page(
         offset = (size_t)dense_start * value_size;
     }
 
-    memcpy(values, (uint8_t*)reader->decoded_values + offset,
-           (size_t)values_to_copy * value_size);
+    /* A grouped scatter already consumed the indices while unpacking them. */
+    if (values && !(reader->pair && reader->pair->active)) {
+        memcpy(values, (uint8_t*)reader->decoded_values + offset,
+               (size_t)values_to_copy * value_size);
+    }
 
     if (def_levels) {
         if (reader->decoded_def_levels) {
             memcpy(def_levels, reader->decoded_def_levels + reader->page_values_read,
                    (size_t)to_copy * sizeof(int16_t));
+        } else if (reader->all_present) {
+            carquet_dispatch_fill_def_levels(def_levels, to_copy, reader->max_def_level);
         } else {
             memset(def_levels, 0, (size_t)to_copy * sizeof(int16_t));
         }

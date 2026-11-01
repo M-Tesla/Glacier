@@ -5,6 +5,9 @@ const std = @import("std");
 
 pub const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
+/// Advertised and accepted frame size. The protocol maximum is 2^24-1.
+const max_frame: usize = 16 * 1024;
+
 pub const FrameType = enum(u8) {
     data = 0,
     headers = 1,
@@ -67,6 +70,7 @@ pub const Conn = struct {
     }
 
     pub fn writeFrame(self: *Conn, typ: FrameType, flags: u8, stream: u32, payload: []const u8) !void {
+        if (payload.len > max_frame) return error.Http2Preface;
         var hdr: [9]u8 = undefined;
         const n: u32 = @intCast(payload.len);
         hdr[0] = @intCast((n >> 16) & 0xff);
@@ -83,6 +87,7 @@ pub const Conn = struct {
     pub fn readFrame(self: *Conn) !Frame {
         const hdr = try self.reader.takeArray(9);
         const n: usize = (@as(usize, hdr[0]) << 16) | (@as(usize, hdr[1]) << 8) | hdr[2];
+        if (n > max_frame) return error.Http2Preface;
         const typ: FrameType = @enumFromInt(hdr[3]);
         const flags = hdr[4];
         const stream = std.mem.readInt(u32, hdr[5..9], .big) & 0x7fff_ffff;
@@ -97,7 +102,7 @@ pub const Conn = struct {
         std.mem.writeInt(u16, p[0..2], 0x4, .big); // INITIAL_WINDOW_SIZE
         std.mem.writeInt(u32, p[2..6], 16 * 1024 * 1024, .big);
         std.mem.writeInt(u16, p[6..8], 0x5, .big); // MAX_FRAME_SIZE
-        std.mem.writeInt(u32, p[8..12], 16 * 1024 * 1024, .big);
+        std.mem.writeInt(u32, p[8..12], @intCast(max_frame), .big);
         try self.writeFrame(.settings, 0, 0, &p);
         try self.writeFrame(.window_update, 0, 0, &windowDelta(16 * 1024 * 1024));
     }
@@ -115,7 +120,18 @@ pub const Conn = struct {
     }
 
     pub fn writeData(self: *Conn, stream: u32, data: []const u8, end_stream: bool) !void {
-        try self.writeFrame(.data, if (end_stream) Flag.end_stream else 0, stream, data);
+        if (data.len == 0) {
+            try self.writeFrame(.data, if (end_stream) Flag.end_stream else 0, stream, &.{});
+            return;
+        }
+        var off: usize = 0;
+        while (off < data.len) {
+            const n = @min(max_frame, data.len - off);
+            const last = off + n == data.len;
+            const flags: u8 = if (last and end_stream) Flag.end_stream else 0;
+            try self.writeFrame(.data, flags, stream, data[off..][0..n]);
+            off += n;
+        }
     }
 
     pub fn writeGrpcMessages(self: *Conn, stream: u32, messages: []const []const u8, trailers_ok: bool) !void {
@@ -178,7 +194,7 @@ pub const Conn = struct {
             } else if (b & 0x20 != 0) {
                 const cap, const n = try decodeInt(payload[i..], 5);
                 i += n;
-                self.dyn_cap = cap;
+                self.dyn_cap = @min(cap, 4096);
                 self.dynEvict();
             } else {
                 const idx, const n = try decodeInt(payload[i..], 4);
@@ -337,7 +353,9 @@ fn huffmanDecode(arena: std.mem.Allocator, src: []const u8) ![]u8 {
     for (src) |byte| {
         cur = (cur << 8) | byte;
         nbits += 8;
+        if (out.items.len > 65536) return error.Hpack;
         decode: while (nbits >= 5) {
+            if (out.items.len > 65536) return error.Hpack;
             var found = false;
             var sym: usize = 0;
             while (sym < 256) : (sym += 1) {

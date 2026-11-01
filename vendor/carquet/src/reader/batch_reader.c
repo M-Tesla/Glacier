@@ -58,9 +58,14 @@ typedef struct carquet_column_data {
 
     /* Dictionary preservation (when config.preserve_dictionaries == true) */
     bool is_dictionary;             /* True if this column has preserved dictionary */
+    bool dictionary_histogram;      /* data is counts[dictionary_count], not one index per row */
     const uint8_t* dictionary_data; /* Pointer to dictionary bytes (view, not owned) */
     int32_t dictionary_count;       /* Number of dictionary entries */
     const uint32_t* dictionary_offsets; /* Offset table for BYTE_ARRAY (view) */
+    /* PLAIN byte-array values from a mixed dictionary chunk. Length-prefixed. */
+    const uint8_t* plain_blob;
+    int64_t plain_bytes;
+    int64_t plain_rows;
 
     /* Nested (single-level LIST/MAP-leaf) reconstruction. When list_offsets is
      * non-NULL this column is a list: `data`/`null_bitmap`/`num_values` describe
@@ -253,6 +258,9 @@ struct carquet_batch_reader {
      * the page filter and with repeated (nested) columns. Drives the
      * dedicated sequential batch_reader_next_row_range() path, bypassing the
      * pipeline. ==================================================================== */
+    void (*plain_page_fn)(const uint8_t *data, size_t size, int32_t nvalues, void *ctx);
+    void *plain_page_ctx;
+
     bool     row_range_active;
     int64_t  row_range_start;       /* global first row, inclusive */
     int64_t  row_range_end;         /* global exclusive end (INT64_MAX = to EOF) */
@@ -457,6 +465,29 @@ static bool column_is_zero_copy_candidate(
     }
 }
 
+static void arm_sum_dictionary(
+    carquet_batch_reader_t* batch_reader,
+    carquet_column_reader_t* col_reader) {
+
+    /* The first data page is decoded during prefetch, before this column is
+     * copied into the batch. Arm the index histogram first, and do not clear
+     * it if that page already added its counts. */
+    col_reader->plain_page_fn = batch_reader->plain_page_fn;
+    col_reader->plain_page_ctx = batch_reader->plain_page_ctx;
+    if (col_reader->sum_dictionary) return;
+    col_reader->sum_active = false;
+    col_reader->plain_rows = 0;
+    col_reader->plain_blob_len = 0;
+    if (!batch_reader->config.sum_dictionaries || !col_reader->preserve_dictionary) return;
+    if (col_reader->type != CARQUET_PHYSICAL_INT32 &&
+        col_reader->type != CARQUET_PHYSICAL_INT64 &&
+        col_reader->type != CARQUET_PHYSICAL_BYTE_ARRAY) return;
+    if (!col_reader->col_meta || !col_reader->col_meta->has_statistics ||
+        !col_reader->col_meta->statistics.has_null_count ||
+        col_reader->col_meta->statistics.null_count != 0) return;
+    col_reader->sum_dictionary = true;
+}
+
 static void read_projected_column(
     carquet_batch_reader_t* batch_reader,
     carquet_row_batch_t* new_batch,
@@ -474,6 +505,7 @@ static void read_projected_column(
     carquet_column_pool_t* pool = &batch_reader->col_pools[col_i];
     size_t value_size = batch_reader->projected_value_sizes[col_i];
     int16_t max_def = batch_reader->projected_max_defs[col_i];
+    if (col_reader->all_present && col_reader->max_rep_level == 0) max_def = 0;
 
     col_data->type = batch_reader->projected_types[col_i];
     col_data->type_length = batch_reader->projected_type_lengths[col_i];
@@ -486,6 +518,7 @@ static void read_projected_column(
      * (before any page load), so the decode/copy width is consistent. Just
      * read the resolved flag here. */
     bool use_dict_preserve = col_reader->preserve_dictionary;
+    arm_sum_dictionary(batch_reader, col_reader);
 
     /* When preserving dictionaries, value_size is sizeof(uint32_t) for indices */
     size_t effective_value_size = use_dict_preserve ? sizeof(uint32_t) : value_size;
@@ -586,6 +619,25 @@ static void read_projected_column(
         col_data->dictionary_data = col_reader->dictionary_data;
         col_data->dictionary_count = col_reader->dictionary_count;
         col_data->dictionary_offsets = col_reader->dictionary_offsets;
+    }
+
+    /* Dictionary pages were counted into the histogram. PLAIN byte-array
+     * pages in the same chunk were copied aside. Neither wrote the index
+     * buffer, so publish those two results and skip the row copy. */
+    if (col_reader->sum_active || col_reader->plain_rows > 0) {
+        if (col_reader->sum_active && col_reader->sum_counts) {
+            col_data->data = col_reader->sum_counts;
+            col_data->dictionary_histogram = true;
+        } else {
+            col_data->data = NULL;
+            col_data->dictionary_histogram = false;
+        }
+        col_data->null_bitmap = NULL;
+        col_data->is_dictionary = true;
+        col_data->plain_blob = col_reader->plain_blob;
+        col_data->plain_bytes = (int64_t)col_reader->plain_blob_len;
+        col_data->plain_rows = col_reader->plain_rows;
+        return;
     }
 
     /* The column reader returns dense non-null values (Parquet convention).
@@ -832,6 +884,7 @@ static void reset_column_reader_for_row_group(
     if (!rg->columns || column_index >= rg->num_columns) {
         col_reader->chunk = NULL;
         col_reader->col_meta = NULL;
+        col_reader->all_present = false;
         col_reader->values_remaining = 0;
         return;
     }
@@ -839,10 +892,12 @@ static void reset_column_reader_for_row_group(
     col_reader->chunk = &rg->columns[column_index];
     if (!col_reader->chunk->has_metadata) {
         col_reader->col_meta = NULL;
+        col_reader->all_present = false;
         col_reader->values_remaining = 0;
         return;
     }
     col_reader->col_meta = &col_reader->chunk->metadata;
+    carquet_column_note_all_present(col_reader);
 
     /* Decide dictionary preservation up front, before any page is loaded.
      * Pages are pre-loaded (and decoded/sized) ahead of the read phase, so the
@@ -882,6 +937,10 @@ static void reset_column_reader_for_row_group(
         col_reader->dictionary_ownership = CARQUET_DATA_OWNED;
         col_reader->has_dictionary = false;
     }
+    col_reader->sum_dictionary = false;
+    col_reader->sum_active = false;
+    col_reader->plain_rows = 0;
+    col_reader->plain_blob_len = 0;
 
     /* If decoded_values is a VIEW (mmap pointer), don't free - just clear */
     if (col_reader->decoded_ownership == CARQUET_DATA_VIEW) {
@@ -1129,7 +1188,9 @@ carquet_batch_reader_t* carquet_batch_reader_create(
             }
         }
 
-        if (has_compression) {
+        /* num_threads < 0: the caller already split the row groups. A nested
+         * pool just starts threads to decode one column. */
+        if (has_compression && batch_reader->config.num_threads >= 0) {
             /* Optimization 6: borrow external pool if provided */
             if (batch_reader->config.thread_pool) {
                 batch_reader->pool = (carquet_worker_pool_t*)batch_reader->config.thread_pool;
@@ -2711,11 +2772,18 @@ carquet_status_t carquet_batch_reader_next(
         int64_t rows_to_read = remaining > batch_reader->config.batch_size
                              ? batch_reader->config.batch_size : remaining;
 
-        /* Copy data from pre-read buffers into batch (zero-copy view) */
+        /* Copy data from pre-read buffers into batch (zero-copy view).
+         * Preserved dictionaries are a dense uint32 index stream plus the
+         * dictionary page on the column reader. The physical stride would
+         * pair those indices into the value type. */
         for (int32_t i = 0; i < batch_reader->num_projected; i++) {
             carquet_column_data_t* col = &new_batch->columns[i];
+            carquet_column_reader_t* cr = slot->col_readers ? slot->col_readers[i] : NULL;
+            int preserved = cr && cr->preserve_dictionary && cr->has_dictionary &&
+                            cr->dictionary_data;
             size_t vs = batch_reader->projected_value_sizes[i];
-            size_t offset = (size_t)slot->rows_consumed * vs;
+            size_t stride = preserved ? sizeof(uint32_t) : vs;
+            size_t offset = (size_t)slot->rows_consumed * stride;
 
             col->data = (uint8_t*)slot->col_values[i] + offset;
             col->num_values = rows_to_read;
@@ -2723,6 +2791,12 @@ carquet_status_t carquet_batch_reader_next(
             col->type_length = batch_reader->projected_type_lengths[i];
             col->ownership = CARQUET_DATA_VIEW;
             col->null_bitmap = NULL;  /* REQUIRED columns — no nulls */
+            if (preserved) {
+                col->is_dictionary = true;
+                col->dictionary_data = cr->dictionary_data;
+                col->dictionary_count = cr->dictionary_count;
+                col->dictionary_offsets = cr->dictionary_offsets;
+            }
         }
 
         slot->rows_consumed += rows_to_read;
@@ -2847,6 +2921,12 @@ carquet_status_t carquet_batch_reader_next(
      *
      * Only parallelize for mmap (fread is not thread-safe) and when there
      * are columns needing decompression (uncompressed pages are trivial). */
+    for (int32_t arm_i = 0; arm_i < batch_reader->num_projected; arm_i++) {
+        if (batch_reader->col_readers[arm_i]) {
+            arm_sum_dictionary(batch_reader, batch_reader->col_readers[arm_i]);
+        }
+    }
+
     bool is_mmap = (batch_reader->reader->mmap_data != NULL);
     bool needs_decompression = false;
     for (int32_t pi = 0; pi < batch_reader->num_projected; pi++) {
@@ -3193,6 +3273,43 @@ carquet_status_t carquet_row_batch_column_dictionary(
     }
 
     return CARQUET_OK;
+}
+
+int carquet_row_batch_column_histogram(
+    const carquet_row_batch_t* batch,
+    int32_t column_index) {
+
+    if (!batch || column_index < 0 || column_index >= batch->num_columns) return 0;
+    return batch->columns[column_index].dictionary_histogram ? 1 : 0;
+}
+
+int carquet_row_batch_column_plain(
+    const carquet_row_batch_t* batch,
+    int32_t column_index,
+    const uint8_t** blob,
+    int64_t* nbytes,
+    int64_t* nrows) {
+
+    if (!batch || !nrows || column_index < 0 || column_index >= batch->num_columns) return -1;
+    const carquet_column_data_t* col = &batch->columns[column_index];
+    if (col->plain_rows <= 0) {
+        *nrows = 0;
+        return -1;
+    }
+    if (blob) *blob = col->plain_blob;
+    if (nbytes) *nbytes = col->plain_blob ? col->plain_bytes : 0;
+    *nrows = col->plain_rows;
+    return 0;
+}
+
+void carquet_batch_reader_set_plain_page(
+    carquet_batch_reader_t* reader,
+    void (*fn)(const uint8_t* data, size_t size, int32_t nvalues, void* ctx),
+    void* ctx) {
+
+    if (!reader) return;
+    reader->plain_page_fn = fn;
+    reader->plain_page_ctx = ctx;
 }
 
 void carquet_row_batch_free(carquet_row_batch_t* batch) {

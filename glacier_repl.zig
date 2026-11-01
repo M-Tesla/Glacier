@@ -159,7 +159,7 @@ pub fn main(init: std.process.Init) !void {
         flight_server.run(gpa, io, warehouse, args.listen, args.flight, out, args.tls_cert, args.tls_key, args.token, args.jwt_jwks, args.oidc_issuer, args.oidc_audience) catch |err| {
             switch (err) {
                 error.TlsRequired => try out.print("glacier serve: bind outside localhost needs TLS\n", .{}),
-                error.TokenRequired => try out.print("glacier serve: public Flight needs --token or --jwt-jwks\n", .{}),
+                error.TokenRequired => try out.print("glacier serve: public bind needs --token or --jwt-jwks\n", .{}),
                 error.InvalidAddress => try out.print("glacier serve: invalid --listen / --flight\n", .{}),
                 else => try out.print("glacier serve failed: {s}\n", .{glacier.err.staticMessage(err)}),
             }
@@ -2229,6 +2229,10 @@ fn printBatch(out: *std.Io.Writer, batch: glacier.Batch) !void {
 }
 
 fn writeCell(out: *std.Io.Writer, col: glacier.Column, row: usize) !void {
+    if (col.isNull(row)) {
+        try out.writeAll("NULL");
+        return;
+    }
     switch (col.data_type) {
         .boolean => try out.print("{d}", .{col.bools[row]}),
         .int32 => try out.print("{d}", .{col.i32s[row]}),

@@ -322,13 +322,17 @@ pub const Reader = struct {
         if (!std.mem.eql(u8, &mag, magic)) return error.InvalidNativeFile;
         if (try self.readU32() != version) return error.InvalidNativeFile;
         self.n_cols = try self.readU32();
+        if (self.n_cols == 0 or self.n_cols > 4096) return error.InvalidNativeFile;
         self.n_rows = try self.readU64();
+        if (self.n_rows > (1 << 28)) return error.InvalidNativeFile;
         self.n_pages = try self.readU32();
+        if (self.n_pages > (1 << 20)) return error.InvalidNativeFile;
         _ = try self.readU32();
         self.pages_left = self.n_pages;
         self.cols = try allocator.alloc(ColMeta, self.n_cols);
         for (self.cols) |*col| {
             const nlen = try self.readU32();
+            if (nlen == 0 or nlen > 1024) return error.InvalidNativeFile;
             const name = try allocator.alloc(u8, nlen);
             try self.readExact(name);
             const tag = try self.readU8();
@@ -556,12 +560,13 @@ fn containsName(names: []const []const u8, name: []const u8) bool {
 
 fn decodePayload(allocator: std.mem.Allocator, r: *Reader, meta: ColMeta, nrows: u32, nbytes: u32) !Column {
     const vlen = try r.readU32();
-    if (vlen != 0 and vlen != nrows) return error.InvalidNativeFile;
+    if (vlen > nrows or (vlen != 0 and vlen != nrows)) return error.InvalidNativeFile;
     var valid: []u8 = &.{};
     if (vlen > 0) {
         valid = try allocator.alloc(u8, vlen);
         try r.readExact(valid);
     }
+    if (@as(u64, nbytes) < 4 + @as(u64, vlen)) return error.InvalidNativeFile;
     const typed_nbytes = nbytes - 4 - vlen;
     var col: Column = .{
         .name = try allocator.dupe(u8, meta.name),
@@ -594,9 +599,18 @@ fn decodePayload(allocator: std.mem.Allocator, r: *Reader, meta: ColMeta, nrows:
             try r.readExact(std.mem.sliceAsBytes(col.f64s));
         },
         .utf8 => {
+            const off_bytes: u64 = (n + 1) * 4;
+            if (off_bytes > typed_nbytes) return error.InvalidNativeFile;
             col.utf8.offsets = try allocator.alloc(u32, n + 1);
             try r.readExact(std.mem.sliceAsBytes(col.utf8.offsets));
-            const blen = typed_nbytes - @as(u32, @intCast((n + 1) * 4));
+            const blen: u32 = typed_nbytes - @as(u32, @intCast(off_bytes));
+            if (col.utf8.offsets[0] != 0) return error.InvalidNativeFile;
+            var prev: u32 = 0;
+            for (col.utf8.offsets) |off| {
+                if (off < prev or off > blen) return error.InvalidNativeFile;
+                prev = off;
+            }
+            if (col.utf8.offsets[n] != blen) return error.InvalidNativeFile;
             col.utf8.bytes = try allocator.alloc(u8, blen);
             try r.readExact(col.utf8.bytes);
         },

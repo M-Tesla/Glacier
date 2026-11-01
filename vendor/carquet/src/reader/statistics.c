@@ -247,6 +247,10 @@ carquet_status_t carquet_reader_column_statistics(
         stats->min_value_size = pstats->min_value_len;
         stats->max_value = pstats->max_value;
         stats->max_value_size = pstats->max_value_len;
+        if (pstats->has_is_min_value_exact)
+            stats->is_min_value_exact = pstats->is_min_value_exact;
+        if (pstats->has_is_max_value_exact)
+            stats->is_max_value_exact = pstats->is_max_value_exact;
     } else if (pstats->min_deprecated && pstats->min_deprecated_len > 0 &&
                pstats->max_deprecated && pstats->max_deprecated_len > 0) {
         stats->has_min_max = true;

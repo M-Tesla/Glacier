@@ -188,7 +188,51 @@ struct carquet_column_reader {
 
     /* Dictionary preservation mode */
     bool preserve_dictionary;   /* If true, skip materialization, keep indices */
+    /* Sum path: histogram indices while decoding instead of writing them. */
+    bool sum_dictionary;
+    bool sum_active;
+    /* Chunk statistics say every value is present. Levels stay in the page
+     * only so the value bytes can be skipped; they are not decoded. */
+    bool all_present;
+    /* Index histogram. Grown to the dictionary size, up to 1<<20 entries. */
+    uint32_t* sum_counts;
+    int32_t sum_cap;
+    /* PLAIN byte-array pages in a dictionary chunk. Length-prefixed, copied
+     * out of the decompressed page because that buffer is reused. */
+    uint8_t* plain_blob;
+    size_t plain_blob_len;
+    size_t plain_blob_cap;
+    int64_t plain_rows;
+    /* When set, a PLAIN page is counted in place and not copied. */
+    void (*plain_page_fn)(const uint8_t *data, size_t size, int32_t nvalues, void *ctx);
+    void *plain_page_ctx;
+    /* Grouped sum: while the value dictionary indices are unpacked, add the
+     * dictionary value into sums[key_index]. The full index vector is not stored. */
+    struct carquet_pair_sum *pair;
 };
+
+/* Key indices are already decoded. Value indices are consumed as they are unpacked. */
+typedef struct carquet_pair_sum {
+    const uint32_t *keys;
+    int64_t key_n;
+    int64_t row;
+    double *sums;
+    uint64_t *counts;
+    uint32_t nslots;
+    int active;
+    int failed;
+} carquet_pair_sum_t;
+
+static inline void carquet_column_note_all_present(carquet_column_reader_t* col) {
+    if (!col) return;
+    col->all_present = false;
+    if (!col->col_meta || col->max_rep_level != 0) return;
+    if (!col->col_meta->has_statistics) return;
+    if (col->col_meta->statistics.has_null_count &&
+        col->col_meta->statistics.null_count == 0) {
+        col->all_present = true;
+    }
+}
 
 /* ============================================================================
  * Internal Functions

@@ -14,7 +14,53 @@ const Database = struct {
     gpa: std.mem.Allocator,
     threaded: std.Io.Threaded,
     session: session_mod.Session,
+    alive: std.atomic.Value(u8) = .init(1),
+    busy: std.atomic.Value(u32) = .init(0),
+    closing: std.atomic.Value(u8) = .init(0),
 };
+
+var live_slots: [256]?*Database = .{null} ** 256;
+
+fn publish(db: *Database) bool {
+    lockApi();
+    defer unlockApi();
+    for (&live_slots) |*slot| {
+        if (slot.* == null) {
+            slot.* = db;
+            return true;
+        }
+    }
+    return false;
+}
+
+fn isLive(db: *Database) bool {
+    for (live_slots) |slot| if (slot == db) return true;
+    return false;
+}
+
+fn unpublish(db: *Database) void {
+    for (&live_slots) |*slot| {
+        if (slot.* == db) slot.* = null;
+    }
+}
+
+fn releaseUnpublished(db: *Database, err_out: ?*?[*:0]u8) ?*Database {
+    db.session.close();
+    db.threaded.deinit();
+    db.gpa.destroy(db);
+    setErr(err_out, "out of memory");
+    return null;
+}
+
+var api_lock = std.atomic.Value(u8).init(0);
+
+fn lockApi() void {
+    while (api_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+}
+
+fn unlockApi() void {
+    api_lock.store(0, .release);
+}
 
 const ResultHandle = struct {
     gpa: std.mem.Allocator,
@@ -29,8 +75,11 @@ fn heap() std.mem.Allocator {
 
 fn setErr(err_out: ?*?[*:0]u8, msg: []const u8) void {
     const slot = err_out orelse return;
-    const z = heap().dupeZ(u8, msg) catch return;
-    slot.* = z.ptr;
+    const p = glacier_malloc(msg.len + 1) orelse return;
+    const bytes: [*]u8 = @ptrCast(p);
+    @memcpy(bytes[0..msg.len], msg);
+    bytes[msg.len] = 0;
+    slot.* = @ptrCast(bytes);
 }
 
 fn failResult(gpa: std.mem.Allocator, msg: []const u8) ?*ResultHandle {
@@ -63,12 +112,13 @@ pub export fn glacier_open(path: ?[*:0]const u8, err_out: ?*?[*:0]u8) callconv(.
         setErr(err_out, "out of memory");
         return null;
     };
-    db.gpa = gpa;
+    db.* = .{ .gpa = gpa, .threaded = undefined, .session = undefined };
     db.threaded = threadedInit(gpa);
     if (path == null) {
         db.session = session_mod.Session.openEmpty(gpa, db.threaded.io()) catch {
             return failOpen(gpa, db, err_out, "out of memory");
         };
+        if (!publish(db)) return releaseUnpublished(db, err_out);
         return db;
     }
     db.session = session_mod.Session.open(gpa, db.threaded.io(), std.mem.span(path.?)) catch |e| {
@@ -78,6 +128,7 @@ pub export fn glacier_open(path: ?[*:0]const u8, err_out: ?*?[*:0]u8) callconv(.
         setErr(err_out, ge.message);
         return null;
     };
+    if (!publish(db)) return releaseUnpublished(db, err_out);
     return db;
 }
 
@@ -105,7 +156,7 @@ pub export fn glacier_open_catalog(
         setErr(err_out, "out of memory");
         return null;
     };
-    db.gpa = gpa;
+    db.* = .{ .gpa = gpa, .threaded = undefined, .session = undefined };
     db.threaded = threadedInit(gpa);
     db.session = session_mod.Session.openRest(gpa, db.threaded.io(), .{
         .endpoint = endpoint,
@@ -118,6 +169,7 @@ pub export fn glacier_open_catalog(
         setErr(err_out, ge.message);
         return null;
     };
+    if (!publish(db)) return releaseUnpublished(db, err_out);
     return db;
 }
 
@@ -135,7 +187,7 @@ pub export fn glacier_open_buffer(buf: ?*const anyopaque, n: usize, err_out: ?*?
         setErr(err_out, "out of memory");
         return null;
     };
-    db.gpa = gpa;
+    db.* = .{ .gpa = gpa, .threaded = undefined, .session = undefined };
     db.threaded = threadedInit(gpa);
     const bytes: [*]const u8 = @ptrCast(ptr);
     db.session = session_mod.Session.openMemory(gpa, db.threaded.io(), bytes[0..n], .parquet) catch |e| {
@@ -145,14 +197,27 @@ pub export fn glacier_open_buffer(buf: ?*const anyopaque, n: usize, err_out: ?*?
         setErr(err_out, ge.message);
         return null;
     };
+    if (!publish(db)) return releaseUnpublished(db, err_out);
     return db;
 }
 
 pub export fn glacier_close(db: ?*Database) callconv(.c) void {
     const h = db orelse return;
+    lockApi();
+    if (!isLive(h) or h.closing.swap(1, .acq_rel) != 0) {
+        unlockApi();
+        return;
+    }
+    h.alive.store(0, .release);
+    h.session.requestCancel();
+    unlockApi();
+    while (h.busy.load(.acquire) != 0) std.atomic.spinLoopHint();
+    lockApi();
+    unpublish(h);
     h.session.close();
     h.threaded.deinit();
     h.gpa.destroy(h);
+    unlockApi();
 }
 
 pub export fn glacier_connect(db: ?*Database, err_out: ?*?[*:0]u8) callconv(.c) ?*Database {
@@ -174,6 +239,19 @@ pub export fn glacier_query(conn: ?*Database, sql: ?[*:0]const u8, err_out: ?*?[
         setErr(err_out, "sql is required");
         return null;
     };
+    lockApi();
+    if (!isLive(db) or db.alive.load(.acquire) == 0) {
+        unlockApi();
+        setErr(err_out, "connection is closed");
+        return null;
+    }
+    _ = db.busy.fetchAdd(1, .acq_rel);
+    unlockApi();
+    defer _ = db.busy.fetchSub(1, .release);
+    if (db.alive.load(.acquire) == 0) {
+        setErr(err_out, "connection is closed");
+        return null;
+    }
     const executed = db.session.execute(std.mem.span(sql_z)) catch |e| {
         const ge = db.session.lastError() orelse errmod.GlacierError.fromZig(e);
         return failResult(db.gpa, ge.message) orelse {
@@ -225,30 +303,39 @@ pub export fn glacier_result_next_arrow(result: ?*ResultHandle, array: ?*ArrowAr
 
 pub export fn glacier_cancel(conn: ?*Database) callconv(.c) void {
     const db = conn orelse return;
+    lockApi();
+    defer unlockApi();
+    if (!isLive(db) or db.alive.load(.acquire) == 0) return;
     db.session.requestCancel();
 }
 
 pub export fn glacier_malloc(n: usize) callconv(.c) ?*anyopaque {
     if (n == 0) return null;
-    const s = heap().alloc(u8, n) catch return null;
-    return s.ptr;
+    const words = (n + @sizeOf(usize) - 1) / @sizeOf(usize) + 1;
+    const buf = heap().alloc(usize, words) catch return null;
+    buf[0] = n;
+    return @ptrCast(buf.ptr + 1);
 }
 
 pub export fn glacier_malloc_free(p: ?*anyopaque, n: usize) callconv(.c) void {
+    _ = n;
+    freeMalloc(p);
+}
+
+fn freeMalloc(p: ?*anyopaque) void {
     const ptr = p orelse return;
-    if (n == 0) return;
-    const bytes: [*]u8 = @ptrCast(ptr);
-    heap().free(bytes[0..n]);
+    const base: [*]usize = @ptrCast(@alignCast(@as([*]u8, @ptrCast(ptr)) - @sizeOf(usize)));
+    const stored = base[0];
+    const words = (stored + @sizeOf(usize) - 1) / @sizeOf(usize) + 1;
+    heap().free(base[0..words]);
 }
 
 pub export fn glacier_free(p: ?*anyopaque) callconv(.c) void {
-    const ptr = p orelse return;
-    const bytes: [*:0]u8 = @ptrCast(ptr);
-    heap().free(std.mem.span(bytes));
+    freeMalloc(p);
 }
 
 pub export fn glacier_version() callconv(.c) [*:0]const u8 {
-    return "0.7.0";
+    return "0.7.1";
 }
 
 pub export fn glacier_api_version() callconv(.c) c_int {
@@ -327,7 +414,7 @@ test "C ABI executes arbitrary SQL not a hardcoded select" {
     defer glacier_close(db);
     _ = glacier_connect(db, &err) orelse return error.ConnectFailed;
 
-    try std.testing.expectEqualStrings("0.7.0", std.mem.span(glacier_version()));
+    try std.testing.expectEqualStrings("0.7.1", std.mem.span(glacier_version()));
     try std.testing.expectEqual(@as(c_int, 2), glacier_api_version());
     {
         var q = try runSql(db, "SELECT 1; SELECT 2");
@@ -393,7 +480,7 @@ test "C ABI executes arbitrary SQL not a hardcoded select" {
         defer glacier_result_destroy(bad);
         try std.testing.expect(qerr == null);
         const msg = glacier_result_error(bad) orelse return error.MissingResultError;
-        try std.testing.expectEqualStrings("JOIN is not supported", std.mem.span(msg));
+        try std.testing.expectEqualStrings("JOIN needs ON or USING", std.mem.span(msg));
         var arr: ArrowArray = .{};
         var sch: ArrowSchema = .{};
         try std.testing.expectEqual(@as(c_int, -1), glacier_result_arrow(bad, &arr, &sch));

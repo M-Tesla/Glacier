@@ -167,23 +167,36 @@ void carquet_bitunpack8_8bit(const uint8_t* input, uint32_t* values) {
  * well-defined. This branchless form is markedly faster than the old
  * bit-at-a-time assembly (matters most for dictionary index decode, whose index
  * width is 9-32 bits for >256-entry dictionaries) and auto-vectorizes cleanly. */
+static uint64_t load_le64(const uint8_t* p) {
+    return (uint64_t)p[0]
+        | ((uint64_t)p[1] << 8)
+        | ((uint64_t)p[2] << 16)
+        | ((uint64_t)p[3] << 24)
+        | ((uint64_t)p[4] << 32)
+        | ((uint64_t)p[5] << 40)
+        | ((uint64_t)p[6] << 48)
+        | ((uint64_t)p[7] << 56);
+}
+
+/* n is 8 or 32. Both make n*bit_width a multiple of 8, so the group is nbytes
+ * long. The extra 8 zero bytes let every value be one little-endian load. */
+static void unpack_var(const uint8_t* input, int bit_width, uint32_t* values, int n) {
+    if (bit_width < 1 || bit_width > 32 || n < 1 || n > 32) return;
+    size_t nbytes = ((size_t)n * (size_t)bit_width) >> 3;
+    uint8_t pad[136];
+    memcpy(pad, input, nbytes);
+    memset(pad + nbytes, 0, 8);
+    uint64_t mask = (bit_width == 32) ? 0xffffffffULL : ((1ULL << bit_width) - 1ULL);
+    for (int i = 0; i < n; i++) {
+        unsigned bit_off = (unsigned)i * (unsigned)bit_width;
+        uint64_t bits = load_le64(pad + (bit_off >> 3));
+        values[i] = (uint32_t)((bits >> (bit_off & 7)) & mask);
+    }
+}
+
 static void carquet_bitunpack8_general(const uint8_t* input, int bit_width,
                                        uint32_t* values) {
-    uint64_t mask = (1ULL << bit_width) - 1;
-
-    for (int i = 0; i < 8; i++) {
-        int bit_off = i * bit_width;
-        int byte_off = bit_off >> 3;
-        int shift = bit_off & 7;
-        int nbytes = (shift + bit_width + 7) >> 3;   /* 1..5 */
-
-        uint64_t bits = 0;
-        for (int b = 0; b < nbytes; b++) {
-            bits |= (uint64_t)input[byte_off + b] << (b * 8);
-        }
-
-        values[i] = (uint32_t)((bits >> shift) & mask);
-    }
+    unpack_var(input, bit_width, values, 8);
 }
 
 void carquet_bitunpack8_32(const uint8_t* input, int bit_width, uint32_t* values) {
@@ -250,9 +263,15 @@ size_t carquet_bitunpack_32(const uint8_t* input, size_t count,
             bytes_consumed += bit_width;
         }
     } else {
+        /* Widths 9-32 have no dedicated kernel. Unpack 32 values from one
+         * padded window, then the leftover groups of 8. */
+        for (; i + 32 <= count; i += 32) {
+            unpack_var(input + bytes_consumed, bit_width, values + i, 32);
+            bytes_consumed += (size_t)bit_width * 4; /* 32 values, bit_width bytes per 8 */
+        }
         for (; i + 8 <= count; i += 8) {
-            carquet_bitunpack8_general(input + bytes_consumed, bit_width, values + i);
-            bytes_consumed += bit_width;  /* 8 values * bit_width bits = bit_width bytes */
+            unpack_var(input + bytes_consumed, bit_width, values + i, 8);
+            bytes_consumed += (size_t)bit_width;
         }
     }
 

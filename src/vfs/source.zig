@@ -736,7 +736,7 @@ fn listPrefixOnce(t: Transport, allocator: std.mem.Allocator, location: []const 
         token = page.token;
         if (!page.truncated) break;
     }
-    return names.items;
+    return names.toOwnedSlice(allocator);
 }
 
 fn getAuthed(t: Transport, allocator: std.mem.Allocator, url: []const u8, kind: StoreKind) ![]u8 {
@@ -1039,6 +1039,40 @@ fn gcsToken(t: Transport) ?[]const u8 {
     return null;
 }
 
+/// Namespace and table names that become a directory under the warehouse.
+/// Rejects empty segments, `..`, separators, and URI schemes.
+pub fn identSafe(name: []const u8) bool {
+    if (name.len == 0 or name.len > 512) return false;
+    if (std.mem.indexOf(u8, name, "://") != null) return false;
+    var it = std.mem.splitScalar(u8, name, '.');
+    var any = false;
+    while (it.next()) |part| {
+        if (part.len == 0 or part.len > 255) return false;
+        any = true;
+        if (std.mem.eql(u8, part, "..")) return false;
+        for (part) |c| {
+            if (c < 0x20 or c == 0x7f or c == '/' or c == '\\') return false;
+        }
+    }
+    return any;
+}
+
+/// Write `text` to `path` via a temporary file. `exclusive` fails if `path` exists.
+pub fn writeAtomic(io: std.Io, path: []const u8, text: []const u8, exclusive: bool) !void {
+    const dir_path = std.fs.path.dirname(path) orelse ".";
+    const base = std.fs.path.basename(path);
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer dir.close(io);
+    var af = try dir.createFileAtomic(io, base, .{ .replace = !exclusive });
+    defer af.deinit(io);
+    var wbuf: [4096]u8 = undefined;
+    var writer = af.file.writer(io, &wbuf);
+    try writer.interface.writeAll(text);
+    try writer.interface.flush();
+    af.file.sync(io) catch {};
+    if (exclusive) try af.link(io) else try af.replace(io);
+}
+
 pub fn joinLocation(allocator: std.mem.Allocator, base: []const u8, rel: []const u8) ![]u8 {
     if (std.mem.indexOf(u8, rel, "://") != null) return allocator.dupe(u8, rel);
     var rest = rel;
@@ -1107,24 +1141,100 @@ pub fn deleteLocation(t: Transport, path: []const u8) !void {
 /// Same path as `cache.filePath`. Drops a stale object after PUT or DELETE.
 fn forgetCached(t: Transport, location: []const u8) void {
     if (comptime @import("builtin").cpu.arch == .wasm32) return;
-    const dest = cachedFilePath(t.allocator, location) catch return;
+    const dest = cachedFilePath(t, location) catch return;
     defer t.allocator.free(dest);
     std.Io.Dir.cwd().deleteFile(t.io, dest) catch {};
+    const sum = std.fmt.allocPrint(t.allocator, "{s}.sum", .{dest}) catch return;
+    defer t.allocator.free(sum);
+    std.Io.Dir.cwd().deleteFile(t.io, sum) catch {};
 }
 
-fn cachedFilePath(allocator: std.mem.Allocator, location: []const u8) ![]u8 {
-    const root = blk: {
-        if (std.c.getenv("GLACIER_TEMP")) |p| {
-            const s = std.mem.span(p);
-            if (s.len > 0) break :blk s;
+fn cachedFilePath(t: Transport, location: []const u8) ![]u8 {
+    return cacheObjectPath(t.allocator, location, t.s3_creds, t.gcs_token, t.azure_token);
+}
+
+var glacier_temp_buf: [512]u8 = undefined;
+var glacier_temp_len: usize = 0;
+var glacier_temp_ready = std.atomic.Value(bool).init(false);
+
+fn fillGlacierTemp(buf: []u8) []const u8 {
+    if (comptime @import("builtin").cpu.arch == .wasm32) return "/tmp/glacier";
+    if (std.c.getenv("XDG_CACHE_HOME")) |p| {
+        const s = std.mem.span(p);
+        if (s.len > 0) {
+            if (std.fmt.bufPrint(buf, "{s}/glacier", .{s})) |out| return out else |_| {}
         }
-        break :blk "/tmp/glacier";
-    };
-    const dir = try std.fs.path.join(allocator, &.{ root, "cache" });
-    defer allocator.free(dir);
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(location, &digest, .{});
+    }
+    if (std.c.getenv("HOME")) |p| {
+        const s = std.mem.span(p);
+        if (s.len > 0) {
+            if (std.fmt.bufPrint(buf, "{s}/.cache/glacier", .{s})) |out| return out else |_| {}
+        }
+    }
+    const fallback = "/tmp/glacier";
+    @memcpy(buf[0..fallback.len], fallback);
+    return buf[0..fallback.len];
+}
+
+pub fn glacierTempRoot() []const u8 {
+    if (comptime @import("builtin").cpu.arch == .wasm32) return "/tmp/glacier";
+    if (std.c.getenv("GLACIER_TEMP")) |p| {
+        const s = std.mem.span(p);
+        if (s.len > 0) return s;
+    }
+    if (glacier_temp_ready.load(.acquire)) return glacier_temp_buf[0..glacier_temp_len];
+    const built = fillGlacierTemp(&glacier_temp_buf);
+    glacier_temp_len = built.len;
+    glacier_temp_ready.store(true, .release);
+    return glacier_temp_buf[0..glacier_temp_len];
+}
+
+pub fn cacheKeyHex(location: []const u8, out: *[64]u8) void {
+    cacheKeyHexCreds(location, null, null, null, out);
+}
+
+pub fn cacheKeyHexCreds(
+    location: []const u8,
+    creds: ?aws.Credentials,
+    gcs: ?[]const u8,
+    azure: ?[]const u8,
+    out: *[64]u8,
+) void {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(location);
+    hasher.update("\n");
+    if (creds) |c| {
+        hasher.update(c.access_key);
+        hasher.update("\n");
+        hasher.update(c.secret_key);
+        if (c.session_token) |tok| hasher.update(tok);
+    } else if (comptime @import("builtin").cpu.arch != .wasm32) {
+        if (std.c.getenv("AWS_ACCESS_KEY_ID")) |p| hasher.update(std.mem.span(p));
+        hasher.update("\n");
+        if (std.c.getenv("AWS_SESSION_TOKEN")) |p| hasher.update(std.mem.span(p));
+        hasher.update("\n");
+        if (std.c.getenv("AWS_SECRET_ACCESS_KEY")) |p| hasher.update(std.mem.span(p));
+    }
+    hasher.update("\n");
+    if (gcs) |tok| hasher.update(tok);
+    hasher.update("\n");
+    if (azure) |tok| hasher.update(tok);
+    const digest = hasher.finalResult();
     const hex = std.fmt.bytesToHex(digest, .lower);
+    @memcpy(out, &hex);
+}
+
+pub fn cacheObjectPath(
+    allocator: std.mem.Allocator,
+    location: []const u8,
+    creds: ?aws.Credentials,
+    gcs: ?[]const u8,
+    azure: ?[]const u8,
+) ![]u8 {
+    const dir = try std.fs.path.join(allocator, &.{ glacierTempRoot(), "cache" });
+    defer allocator.free(dir);
+    var hex: [64]u8 = undefined;
+    cacheKeyHexCreds(location, creds, gcs, azure, &hex);
     return std.fs.path.join(allocator, &.{ dir, &hex });
 }
 

@@ -129,7 +129,9 @@ pub const Client = struct {
         const cfg = try parseConfigObject(allocator, cfg_body);
         client.config = cfg;
         client.prefix = cfg.prefix;
-        if (cfg.token) |tok| client.token = tok;
+        if (client.token == null) {
+            if (cfg.token) |tok| client.token = tok;
+        }
         return client;
     }
 
@@ -361,6 +363,7 @@ pub const Client = struct {
             hdrs[n] = .{ .name = "content-type", .value = "application/json" };
             n += 1;
         }
+        if (self.extra_headers.len > 8) return error.RestCatalogFailed;
         for (self.extra_headers) |h| {
             hdrs[n] = .{ .name = h.name, .value = h.value };
             n += 1;
@@ -815,6 +818,89 @@ fn copyCreds(allocator: std.mem.Allocator, creds: aws.Credentials) !aws.Credenti
     };
 }
 
+const body_cap: usize = 8 * 1024 * 1024;
+
+const CapBody = struct {
+    allocator: std.mem.Allocator,
+    list: std.ArrayList(u8) = .empty,
+    owned: bool = false,
+    writer: std.Io.Writer = undefined,
+
+    const vtable = std.Io.Writer.VTable{
+        .drain = drain,
+        .flush = std.Io.Writer.noopFlush,
+        .rebase = rebase,
+    };
+
+    fn init(allocator: std.mem.Allocator) CapBody {
+        return .{
+            .allocator = allocator,
+            .writer = .{
+                .buffer = &.{},
+                .vtable = &vtable,
+            },
+        };
+    }
+
+    fn deinit(self: *CapBody) void {
+        self.list.deinit(self.allocator);
+        if (self.owned) self.allocator.free(self.writer.buffer);
+    }
+
+    fn append(self: *CapBody, bytes: []const u8) std.Io.Writer.Error!void {
+        if (bytes.len > body_cap or self.list.items.len > body_cap - bytes.len) return error.WriteFailed;
+        self.list.appendSlice(self.allocator, bytes) catch return error.WriteFailed;
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *CapBody = @fieldParentPtr("writer", w);
+        if (w.end > 0) {
+            try self.append(w.buffer[0..w.end]);
+            w.end = 0;
+        }
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |bytes| {
+            try self.append(bytes);
+            n += bytes.len;
+        }
+        if (splat == 0) return n;
+        const pattern = data[data.len - 1];
+        var i: usize = 0;
+        while (i < splat) : (i += 1) {
+            try self.append(pattern);
+            n += pattern.len;
+        }
+        return n;
+    }
+
+    fn rebase(w: *std.Io.Writer, preserve: usize, minimum_len: usize) std.Io.Writer.Error!void {
+        const self: *CapBody = @fieldParentPtr("writer", w);
+        const keep = @min(preserve, w.end);
+        const drop = w.end - keep;
+        if (drop > 0) {
+            try self.append(w.buffer[0..drop]);
+            std.mem.copyForwards(u8, w.buffer[0..keep], w.buffer[drop..w.end]);
+            w.end = keep;
+        }
+        if (w.buffer.len - w.end >= minimum_len) return;
+        const need = std.math.add(usize, preserve, minimum_len) catch return error.WriteFailed;
+        if (need > body_cap or self.list.items.len > body_cap - need) return error.WriteFailed;
+        const new_buf = self.allocator.alloc(u8, need) catch return error.WriteFailed;
+        @memcpy(new_buf[0..w.end], w.buffer[0..w.end]);
+        if (self.owned) self.allocator.free(w.buffer);
+        w.buffer = new_buf;
+        self.owned = true;
+    }
+
+    fn finish(self: *CapBody) std.mem.Allocator.Error![]u8 {
+        if (self.writer.end > 0) {
+            self.append(self.writer.buffer[0..self.writer.end]) catch return error.OutOfMemory;
+            self.writer.end = 0;
+        }
+        return self.list.toOwnedSlice(self.allocator);
+    }
+};
+
 fn fetch(
     allocator: std.mem.Allocator,
     t: Transport,
@@ -823,18 +909,18 @@ fn fetch(
     extra_headers: []const std.http.Header,
     payload: ?[]const u8,
 ) ![]u8 {
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    defer aw.deinit();
+    var body_w = CapBody.init(allocator);
+    defer body_w.deinit();
     const result = t.http.fetch(.{
         .location = .{ .url = url },
         .method = method,
         .payload = payload,
         .extra_headers = extra_headers,
-        .response_writer = &aw.writer,
+        .response_writer = &body_w.writer,
         .keep_alive = false,
         .headers = .{ .accept_encoding = .omit },
     }) catch return error.RestCatalogFailed;
-    const body = try aw.toOwnedSlice();
+    const body = try body_w.finish();
     errdefer allocator.free(body);
     return switch (result.status) {
         .ok, .created, .no_content => body,

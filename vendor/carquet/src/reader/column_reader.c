@@ -111,7 +111,7 @@ int64_t carquet_column_read_batch_ex(
             return -1;
     }
 
-    if (reader->max_def_level > 0 && !def_levels) {
+    if (reader->max_def_level > 0 && !reader->all_present && !def_levels) {
         scratch_def_levels = carquet_mem_malloc((size_t)max_values * sizeof(*scratch_def_levels));
         if (!scratch_def_levels) {
             CARQUET_SET_ERROR(error, CARQUET_ERROR_OUT_OF_MEMORY,
@@ -125,10 +125,13 @@ int64_t carquet_column_read_batch_ex(
     while (total_read < max_values && reader->values_remaining > 0) {
         int64_t values_read = 0;
         int64_t to_read = max_values - total_read;
-        bool nullable = reader->max_def_level > 0;
+        bool nullable = reader->max_def_level > 0 && !reader->all_present;
 
-        uint8_t* value_ptr = (uint8_t*)values +
-            (size_t)(nullable ? dense_values_read : total_read) * value_size;
+        uint8_t* value_ptr = NULL;
+        if (values) {
+            value_ptr = (uint8_t*)values +
+                (size_t)(nullable ? dense_values_read : total_read) * value_size;
+        }
         int16_t* def_ptr = def_levels ? def_levels + total_read :
             (scratch_def_levels ? scratch_def_levels + total_read : NULL);
         int16_t* rep_ptr = rep_levels ? rep_levels + total_read : NULL;

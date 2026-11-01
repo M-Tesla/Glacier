@@ -26,8 +26,8 @@ pub const ScanStats = physical.ScanStats;
 pub const GlacierError = errmod.GlacierError;
 pub const RestOptions = rest_catalog.Options;
 
-var last_open_buf: [512]u8 = undefined;
-var last_open_err: ?GlacierError = null;
+threadlocal var last_open_buf: [512]u8 = undefined;
+threadlocal var last_open_err: ?GlacierError = null;
 
 pub fn lastOpenError() ?GlacierError {
     return last_open_err;
@@ -174,7 +174,7 @@ pub const Session = struct {
 
     fn armCancel(self: *Session) bool {
         const pending = self.cancel.flag.swap(0, .acq_rel) != 0;
-        self.cancel.checks = 0;
+        self.cancel.checks.store(0, .monotonic);
         self.armDeadline();
         physical.bindCancel(&self.cancel);
         return pending;
@@ -294,6 +294,61 @@ pub const Session = struct {
         return session;
     }
 
+    fn s3EndpointOk(e: []const u8) bool {
+        if (e.len == 0 or e.len > 512) return false;
+        const rest = if (std.mem.startsWith(u8, e, "https://"))
+            e["https://".len..]
+        else if (std.mem.startsWith(u8, e, "http://"))
+            e["http://".len..]
+        else
+            return false;
+        if (rest.len == 0) return false;
+        for (e) |c| {
+            if (c <= 0x20 or c == 0x7f or c == '\\') return false;
+        }
+        if (std.mem.indexOfAny(u8, rest, "@?#") != null) return false;
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+        const hostport = rest[0..slash];
+        if (hostport.len == 0 or hostport[0] == ':') return false;
+        var host = s3Host(hostport);
+        if (host.len > 0 and host[host.len - 1] == '.') host = host[0 .. host.len - 1];
+        if (host.len == 0) return false;
+        return !s3LinkLocal(host);
+    }
+
+    fn s3Host(hostport: []const u8) []const u8 {
+        if (hostport[0] == '[') {
+            const end = std.mem.indexOfScalar(u8, hostport, ']') orelse return "";
+            if (end < 2) return "";
+            return hostport[1..end];
+        }
+        const colon = std.mem.indexOfScalar(u8, hostport, ':') orelse return hostport;
+        return hostport[0..colon];
+    }
+
+    fn s3LinkLocal(host: []const u8) bool {
+        if (std.ascii.eqlIgnoreCase(host, "metadata.google.internal")) return true;
+        if (std.ascii.eqlIgnoreCase(host, "fd00:ec2::254")) return true;
+        var parts: [4]u8 = undefined;
+        var it = std.mem.splitScalar(u8, host, '.');
+        var i: usize = 0;
+        while (it.next()) |p| {
+            if (i >= 4 or p.len == 0) return false;
+            parts[i] = std.fmt.parseInt(u8, p, 10) catch return false;
+            i += 1;
+        }
+        return i == 4 and parts[0] == 169 and parts[1] == 254;
+    }
+
+    test "s3 endpoint rejects metadata and userinfo" {
+        try std.testing.expect(s3EndpointOk("http://127.0.0.1:9000"));
+        try std.testing.expect(s3EndpointOk("https://s3.us-east-1.amazonaws.com"));
+        try std.testing.expect(!s3EndpointOk("http://169.254.169.254/latest"));
+        try std.testing.expect(!s3EndpointOk("http://metadata.google.internal/"));
+        try std.testing.expect(!s3EndpointOk("http://user:pass@127.0.0.1:9000"));
+        try std.testing.expect(!s3EndpointOk("file:///tmp/x"));
+    }
+
     fn applyCatalogConfig(self: *Session, cfg: rest_catalog.Config) !void {
         const a = self.catalog_arena.allocator();
         if (cfg.s3_access_key_id) |ak| {
@@ -306,7 +361,10 @@ pub const Session = struct {
                 };
             }
         }
-        if (cfg.s3_endpoint) |e| self.s3_endpoint = try a.dupe(u8, e);
+        if (cfg.s3_endpoint) |e| {
+            if (!s3EndpointOk(e)) return error.RestCatalogFailed;
+            self.s3_endpoint = try a.dupe(u8, e);
+        }
         if (cfg.s3_region) |r| self.s3_region = try a.dupe(u8, r);
         if (cfg.gcs_token) |tok| self.gcs_token = try a.dupe(u8, tok);
         if (cfg.gcs_project_id) |p| self.gcs_user_project = try a.dupe(u8, p);
@@ -625,6 +683,7 @@ pub const Session = struct {
                         }
                         delta.columns = renamed;
                         acc = try physical.concatUnion(a, acc, delta);
+                        if (spill.batchBytes(acc) > spill.memoryCap()) return error.OutOfMemory;
                         if (!body.union_all) acc = try physical.distinctRows(a, acc);
                         prev = delta;
                     } else return error.UnsupportedSql;
@@ -839,6 +898,10 @@ pub const Session = struct {
         env: []const NamedBatch,
     ) !*sql.BoolExpr {
         switch (expr.*) {
+            .@"not" => |inner| {
+                expr.@"not" = try self.rewriteBool(a, inner, outer, stats, env);
+                return expr;
+            },
             .@"and" => |b| {
                 expr.@"and".left = try self.rewriteBool(a, b.left, outer, stats, env);
                 expr.@"and".right = try self.rewriteBool(a, b.right, outer, stats, env);
@@ -936,6 +999,7 @@ pub const Session = struct {
         scan.offset = null;
         if (sql.hasCorrelation(&scan)) return error.UnsupportedSql;
         var input = try self.runLeafEnv(a, scan, stats, env);
+        if (spill.batchBytes(input) > spill.memoryCap()) return error.OutOfMemory;
 
         if (where_corr) {
             const keep = try a.alloc(bool, input.len);
@@ -1010,6 +1074,7 @@ pub const Session = struct {
         left_q.ctes = &.{};
         if (sql.hasCorrelation(&left_q)) return error.UnsupportedSql;
         const left = try self.runLeafEnv(a, left_q, stats, env);
+        if (spill.batchBytes(left) > spill.memoryCap()) return error.OutOfMemory;
         if (left.len == 0) {
             var empty_q = query;
             empty_q.join = null;
@@ -1043,7 +1108,12 @@ pub const Session = struct {
             piece_q.limit = null;
             piece_q.offset = null;
             const piece = try physical.joinAndTail(a, one, right, piece_q);
-            acc = if (acc) |prev| try physical.concatUnion(a, prev, piece) else piece;
+            if (spill.batchBytes(piece) > spill.memoryCap()) return error.OutOfMemory;
+            if (acc) |prev| {
+                const merged = try physical.concatUnion(a, prev, piece);
+                if (spill.batchBytes(merged) > spill.memoryCap()) return error.OutOfMemory;
+                acc = merged;
+            } else acc = piece;
         }
         const joined = acc orelse return physical.executeOnBatch(a, left, query);
         var tail = query;
@@ -1091,7 +1161,9 @@ pub const Session = struct {
                 else => return error.UnsupportedSql,
             }
         }
-        return .{ .columns = columns, .len = input.len };
+        const out: Batch = .{ .columns = columns, .len = input.len };
+        if (spill.batchBytes(out) > spill.memoryCap()) return error.OutOfMemory;
+        return out;
     }
 
     fn groundPred(
@@ -1105,6 +1177,11 @@ pub const Session = struct {
         env: []const NamedBatch,
     ) !*sql.BoolExpr {
         switch (expr.*) {
+            .@"not" => |inner| {
+                const node = try a.create(sql.BoolExpr);
+                node.* = .{ .@"not" = try self.groundPred(a, inner, outer, batch, row, stats, env) };
+                return node;
+            },
             .@"and" => |b| {
                 const node = try a.create(sql.BoolExpr);
                 node.* = .{ .@"and" = .{
@@ -1301,6 +1378,11 @@ pub const Session = struct {
                     .left = try self.bindBool(a, b.left, inner, outer, batch, row, stats, env),
                     .right = try self.bindBool(a, b.right, inner, outer, batch, row, stats, env),
                 } };
+                return node;
+            },
+            .@"not" => |child| {
+                const node = try a.create(sql.BoolExpr);
+                node.* = .{ .@"not" = try self.bindBool(a, child, inner, outer, batch, row, stats, env) };
                 return node;
             },
             .cmp => |c| {
@@ -1947,6 +2029,7 @@ pub const Session = struct {
         if (ct.temporary) return self.executeCreateTemp(a, ct);
         try refuseWrite();
         const target = try self.resolveWrite(a, ct.ident);
+        try self.refusePolicyRewrite(target);
         const fields = if (ct.as_select) |q| blk: {
             var stats: ScanStats = .{};
             const input = try self.runQuery(a, q, &stats);
@@ -2891,6 +2974,7 @@ pub const Session = struct {
 
     fn sealBool(self: *Session, a: std.mem.Allocator, e: *sql.BoolExpr) anyerror!void {
         switch (e.*) {
+            .@"not" => |inner| try self.sealBool(a, inner),
             .@"and", .@"or" => |b| {
                 try self.sealBool(a, b.left);
                 try self.sealBool(a, b.right);
@@ -3524,6 +3608,7 @@ fn predHasSub(expr: ?*sql.BoolExpr) bool {
     return switch (e.*) {
         .in_query, .cmp_query, .exists => true,
         .cmp => |c| valueHasSub(c.left) or valueHasSub(c.right),
+        .@"not" => |inner| predHasSub(inner),
         .@"and", .@"or" => |b| predHasSub(b.left) or predHasSub(b.right),
         else => false,
     };
@@ -5051,7 +5136,7 @@ test "GlacierError carries a message not the error name" {
 
     try std.testing.expectError(error.UnsupportedJoin, session.execute("SELECT * FROM a JOIN b"));
     const ge = session.lastError() orelse return error.MissingGlacierError;
-    try std.testing.expectEqualStrings("JOIN is not supported", ge.message);
+    try std.testing.expectEqualStrings("JOIN needs ON or USING", ge.message);
     try std.testing.expectEqual(errmod.Code.unsupported_join, ge.code);
 
     try std.testing.expectError(error.TableNotFound, session.execute("SELECT * FROM nope"));
@@ -6900,7 +6985,7 @@ test "Session opens s3 Iceberg via path-style mock" {
     }
 }
 
-test "public Firebolt nation Iceberg reads metadata avro and parquet from s3" {
+test "public Firebolt nation data file outside the table directory is refused" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     if (@import("builtin").cpu.arch == .wasm32) return error.SkipZigTest;
     var da: std.heap.DebugAllocator(.{}) = .init;
@@ -6910,53 +6995,9 @@ test "public Firebolt nation Iceberg reads metadata avro and parquet from s3" {
     defer threaded.deinit();
     const io = threaded.io();
 
+    // nation.parquet lives under tpch/parquet, not under the Iceberg table directory.
     const nation = "s3://firebolt-core-us-east-1/test_data/tpch/iceberg/tpch.db/nation";
-    var session = try Session.open(gpa, io, nation);
-    defer session.close();
-    try std.testing.expect(session.files.len >= 1);
-    for (session.files) |f| {
-        try std.testing.expect(std.mem.startsWith(u8, f.path, "s3://"));
-    }
-    {
-        var result = try session.execute("SELECT COUNT(*)");
-        defer result.deinit();
-        const b = result.nextBatch() orelse return error.EmptyResult;
-        try std.testing.expectEqual(@as(i64, 25), b.columns[0].i64s[0]);
-    }
-    for (session.files) |f| {
-        const cached = try cache.filePath(gpa, f.path);
-        defer gpa.free(cached);
-        const st = try std.Io.Dir.cwd().statFile(io, cached, .{});
-        try std.testing.expect(st.size > 0);
-    }
-    {
-        var result = try session.execute("SELECT n_nationkey, n_name ORDER BY n_nationkey LIMIT 3");
-        defer result.deinit();
-        const b = result.nextBatch() orelse return error.EmptyResult;
-        try std.testing.expectEqual(@as(usize, 3), b.len);
-        try std.testing.expectEqual(DataType.int32, b.columns[0].data_type);
-        try std.testing.expectEqual(@as(i32, 0), b.columns[0].i32s[0]);
-        try std.testing.expectEqualStrings("ALGERIA", b.columns[1].strAt(0));
-        try std.testing.expectEqual(@as(i32, 1), b.columns[0].i32s[1]);
-        try std.testing.expectEqualStrings("ARGENTINA", b.columns[1].strAt(1));
-        try std.testing.expectEqual(@as(i32, 2), b.columns[0].i32s[2]);
-        try std.testing.expectEqualStrings("BRAZIL", b.columns[1].strAt(2));
-    }
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const table = try iceberg.openTable(arena.allocator(), session.transport(), nation);
-    const snap = table.metadata.currentSnapshot() orelse return error.TestUnexpectedResult;
-    const manifest = try iceberg.relocatePath(arena.allocator(), table.dir, table.metadata.location, snap.manifest_list);
-    const manifest_cache = try cache.filePath(gpa, manifest);
-    defer gpa.free(manifest_cache);
-    const manifest_st = try std.Io.Dir.cwd().statFile(io, manifest_cache, .{});
-    try std.testing.expect(manifest_st.size > 0);
-    const hint = try vfs.joinLocation(gpa, nation, "metadata/version-hint.text");
-    defer gpa.free(hint);
-    const hint_cache = try cache.filePath(gpa, hint);
-    defer gpa.free(hint_cache);
-    const hint_st = try std.Io.Dir.cwd().statFile(io, hint_cache, .{});
-    try std.testing.expect(hint_st.size > 0);
+    try std.testing.expectError(error.InvalidMetadata, Session.open(gpa, io, nation));
 }
 
 test "parquet decimal uuid timestamp sql" {

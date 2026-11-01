@@ -45,20 +45,15 @@ fn httpWindow() usize {
 }
 
 pub fn tempRoot() []const u8 {
-    if (comptime @import("builtin").cpu.arch == .wasm32) return "/tmp/glacier";
-    if (std.c.getenv("GLACIER_TEMP")) |p| {
-        const s = std.mem.span(p);
-        if (s.len > 0) return s;
-    }
-    return "/tmp/glacier";
+    return @import("source.zig").glacierTempRoot();
 }
 
 pub fn filePath(allocator: std.mem.Allocator, location: []const u8) ![]u8 {
-    const dir = try std.fs.path.join(allocator, &.{ tempRoot(), "cache" });
-    defer allocator.free(dir);
-    var hex: [64]u8 = undefined;
-    hashHex(location, &hex);
-    return std.fs.path.join(allocator, &.{ dir, &hex });
+    return @import("source.zig").cacheObjectPath(allocator, location, null, null, null);
+}
+
+fn filePathFor(t: Transport, location: []const u8) ![]u8 {
+    return @import("source.zig").cacheObjectPath(t.allocator, location, t.s3_creds, t.gcs_token, t.azure_token);
 }
 
 const PrefetchJob = struct {
@@ -125,7 +120,7 @@ pub fn materialize(t: Transport, location: []const u8) ![]u8 {
     defer t.allocator.free(cache_dir);
     try std.Io.Dir.cwd().createDirPath(t.io, cache_dir);
 
-    const dest = try filePath(t.allocator, location);
+    const dest = try filePathFor(t, location);
     errdefer t.allocator.free(dest);
     if (cachedOk(t.io, dest, size)) return dest;
 
@@ -189,19 +184,45 @@ pub fn materialize(t: Transport, location: []const u8) ![]u8 {
         }
     }
     try std.Io.Dir.cwd().rename(part, std.Io.Dir.cwd(), dest, t.io);
+    if (edgeStamp(t.io, dest, size)) |stamp| {
+        const sum_path = std.fmt.allocPrint(t.allocator, "{s}.sum", .{dest}) catch return dest;
+        defer t.allocator.free(sum_path);
+        std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = sum_path, .data = &stamp }) catch {};
+    } else |_| {}
     return dest;
 }
 
 fn cachedOk(io: std.Io, path: []const u8, size: u64) bool {
     const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
-    return st.size == size;
+    if (st.size != size) return false;
+    const sum_path = std.fmt.allocPrint(std.heap.page_allocator, "{s}.sum", .{path}) catch return false;
+    defer std.heap.page_allocator.free(sum_path);
+    var got: [32]u8 = undefined;
+    const file = std.Io.Dir.cwd().openFile(io, sum_path, .{ .mode = .read_only }) catch return false;
+    defer file.close(io);
+    const n = file.readPositionalAll(io, &got, 0) catch return false;
+    if (n != 32) return false;
+    const want = edgeStamp(io, path, size) catch return false;
+    return std.mem.eql(u8, &got, &want);
 }
 
-fn hashHex(location: []const u8, out: *[64]u8) void {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(location, &digest, .{});
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    @memcpy(out, &hex);
+fn edgeStamp(io: std.Io, path: []const u8, size: u64) ![32]u8 {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+    defer file.close(io);
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [65536]u8 = undefined;
+    const head: usize = @intCast(@min(size, buf.len));
+    if (head > 0) {
+        const n = try file.readPositionalAll(io, buf[0..head], 0);
+        hasher.update(buf[0..n]);
+    }
+    if (size > buf.len) {
+        const tail_at = size - buf.len;
+        const n = try file.readPositionalAll(io, &buf, tail_at);
+        hasher.update(buf[0..n]);
+    }
+    hasher.update(std.mem.asBytes(&size));
+    return hasher.finalResult();
 }
 
 test "cache key is stable for a URL" {

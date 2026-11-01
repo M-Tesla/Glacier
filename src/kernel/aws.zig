@@ -292,14 +292,23 @@ pub fn hmacSha256(key: []const u8, msg: []const u8) [32]u8 {
     return out;
 }
 
-pub fn signingKey(secret: []const u8, date_stamp: []const u8, region: []const u8, service: []const u8) [32]u8 {
-    var k_secret_buf: [128]u8 = undefined;
-    const k_secret = std.fmt.bufPrint(&k_secret_buf, "AWS4{s}", .{secret}) catch
-        unreachable;
+fn signingKeyFrom(k_secret: []const u8, date_stamp: []const u8, region: []const u8, service: []const u8) [32]u8 {
     const k_date = hmacSha256(k_secret, date_stamp);
     const k_region = hmacSha256(&k_date, region);
     const k_service = hmacSha256(&k_region, service);
     return hmacSha256(&k_service, "aws4_request");
+}
+
+pub fn signingKey(secret: []const u8, date_stamp: []const u8, region: []const u8, service: []const u8) [32]u8 {
+    if (secret.len > 124) {
+        const buf = std.heap.page_allocator.alloc(u8, 4 + secret.len) catch return .{0} ** 32;
+        defer std.heap.page_allocator.free(buf);
+        const k_secret = std.fmt.bufPrint(buf, "AWS4{s}", .{secret}) catch return .{0} ** 32;
+        return signingKeyFrom(k_secret, date_stamp, region, service);
+    }
+    var k_secret_buf: [128]u8 = undefined;
+    const k_secret = std.fmt.bufPrint(&k_secret_buf, "AWS4{s}", .{secret}) catch return .{0} ** 32;
+    return signingKeyFrom(k_secret, date_stamp, region, service);
 }
 
 pub fn formatAmzDate(epoch_secs: i64, buf: *[16]u8) []const u8 {

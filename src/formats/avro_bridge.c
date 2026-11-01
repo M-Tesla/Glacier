@@ -203,6 +203,7 @@ static int open_mem_reader(const void *buf, size_t size, avro_file_reader_t *out
     }
     if (avro_file_reader_fp(fp, "memory.avro", 1, out)) {
         set_err(err, err_len, avro_strerror());
+        fclose(fp);
         return -1;
     }
     *fp_out = fp;
@@ -441,24 +442,38 @@ GLACIER_INTERNAL void glacier_avro_close(void *reader) {
 }
 
 static int grow_col(gavro_col *col, int64_t n) {
+    if (n < 0 || n > (1 << 24)) return -1;
     if (n == 0) return 0;
+    void *next;
     switch (col->type) {
     case GAVRO_BOOL:
-        col->bools = realloc(col->bools, (size_t)n);
-        return col->bools ? 0 : -1;
+        next = realloc(col->bools, (size_t)n);
+        if (!next) return -1;
+        col->bools = next;
+        return 0;
     case GAVRO_INT32:
-        col->i32s = realloc(col->i32s, (size_t)n * sizeof(int32_t));
-        return col->i32s ? 0 : -1;
+        next = realloc(col->i32s, (size_t)n * sizeof(int32_t));
+        if (!next) return -1;
+        col->i32s = next;
+        return 0;
     case GAVRO_INT64:
-        col->i64s = realloc(col->i64s, (size_t)n * sizeof(int64_t));
-        return col->i64s ? 0 : -1;
+        next = realloc(col->i64s, (size_t)n * sizeof(int64_t));
+        if (!next) return -1;
+        col->i64s = next;
+        return 0;
     case GAVRO_DOUBLE:
-        col->f64s = realloc(col->f64s, (size_t)n * sizeof(double));
-        return col->f64s ? 0 : -1;
+        next = realloc(col->f64s, (size_t)n * sizeof(double));
+        if (!next) return -1;
+        col->f64s = next;
+        return 0;
     case GAVRO_UTF8:
-        col->strs = realloc(col->strs, (size_t)n * sizeof(char *));
-        col->str_lens = realloc(col->str_lens, (size_t)n * sizeof(int32_t));
-        return (col->strs && col->str_lens) ? 0 : -1;
+        next = realloc(col->strs, (size_t)n * sizeof(char *));
+        if (!next) return -1;
+        col->strs = next;
+        next = realloc(col->str_lens, (size_t)n * sizeof(int32_t));
+        if (!next) return -1;
+        col->str_lens = next;
+        return 0;
     default:
         return -1;
     }

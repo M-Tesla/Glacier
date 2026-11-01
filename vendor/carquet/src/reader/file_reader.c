@@ -947,6 +947,7 @@ carquet_column_reader_t* carquet_reader_get_column(
 
     col_reader->values_remaining = col_reader->col_meta->num_values;
     col_reader->data_start_offset = col_reader->col_meta->data_page_offset;
+    carquet_column_note_all_present(col_reader);
 
     return col_reader;
 }
@@ -971,6 +972,8 @@ void carquet_column_reader_free(carquet_column_reader_t* reader) {
     carquet_mem_free(reader->decoded_rep_levels);
     carquet_mem_free(reader->indices_buffer);
     carquet_mem_free(reader->decompress_buffer);
+    carquet_mem_free(reader->sum_counts);
+    carquet_mem_free(reader->plain_blob);
     carquet_mem_free(reader);
 }
 

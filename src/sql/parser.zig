@@ -50,6 +50,9 @@ pub const Error = error{
 
 const ParseError = Error || std.mem.Allocator.Error;
 
+threadlocal var parse_depth: u16 = 0;
+const parse_depth_max: u16 = 512;
+
 pub const CmpOp = enum { eq, ne, lt, le, gt, ge };
 
 pub const Literal = union(enum) {
@@ -146,6 +149,7 @@ pub const Like = struct {
     left: CmpLeft,
     pattern: []const u8,
     negated: bool,
+    escape: u8 = 0,
 };
 
 pub const InList = struct {
@@ -189,6 +193,7 @@ pub const BoolExpr = union(enum) {
     exists: Exists,
     @"and": Binary,
     @"or": Binary,
+    @"not": *BoolExpr,
 };
 
 pub const Binary = struct {
@@ -743,6 +748,10 @@ const Lexer = struct {
             } else if (c == '-' and self.pos + 1 < self.sql.len and self.sql[self.pos + 1] == '-') {
                 self.pos += 2;
                 while (self.pos < self.sql.len and self.sql[self.pos] != '\n') self.pos += 1;
+            } else if (c == '/' and self.pos + 1 < self.sql.len and self.sql[self.pos + 1] == '*') {
+                self.pos += 2;
+                while (self.pos + 1 < self.sql.len and !(self.sql[self.pos] == '*' and self.sql[self.pos + 1] == '/')) self.pos += 1;
+                if (self.pos + 1 < self.sql.len) self.pos += 2 else self.pos = self.sql.len;
             } else break;
         }
     }
@@ -760,6 +769,20 @@ const Lexer = struct {
             return t;
         }
         return self.lex();
+    }
+
+    /// `e`/`E` plus an optional sign and at least one digit stays inside the number.
+    /// `1e` without those digits is a number followed by an identifier.
+    fn takeExponent(self: *Lexer) void {
+        if (self.pos >= self.sql.len) return;
+        const mark = self.sql[self.pos];
+        if (mark != 'e' and mark != 'E') return;
+        var j = self.pos + 1;
+        if (j < self.sql.len and (self.sql[j] == '+' or self.sql[j] == '-')) j += 1;
+        const digits = j;
+        while (j < self.sql.len and isDigit(self.sql[j])) j += 1;
+        if (j == digits) return;
+        self.pos = j;
     }
 
     fn lex(self: *Lexer) Error!Token {
@@ -817,6 +840,23 @@ const Lexer = struct {
             self.pos += 1;
             return .{ .kind = .gt, .start = start, .len = 1 };
         }
+        if (c == '"') {
+            self.pos += 1;
+            const inner = self.pos;
+            while (self.pos < self.sql.len) {
+                if (self.sql[self.pos] == '"') {
+                    if (self.pos + 1 < self.sql.len and self.sql[self.pos + 1] == '"') {
+                        self.pos += 2;
+                        continue;
+                    }
+                    const end = self.pos;
+                    self.pos += 1;
+                    return .{ .kind = .ident, .start = inner, .len = end - inner };
+                }
+                self.pos += 1;
+            }
+            return error.UnexpectedEof;
+        }
         if (c == '\'') {
             self.pos += 1;
             while (self.pos < self.sql.len) {
@@ -854,6 +894,7 @@ const Lexer = struct {
                 self.pos += 1;
                 while (self.pos < self.sql.len and isDigit(self.sql[self.pos])) self.pos += 1;
             }
+            self.takeExponent();
             return .{ .kind = .number, .start = start, .len = self.pos - start };
         }
         if (isIdentStart(c)) {
@@ -1258,8 +1299,13 @@ fn parseValueExpr(allocator: std.mem.Allocator, lexer: *Lexer, sql: []const u8, 
     return parseSum(allocator, lexer, sql, allow_agg);
 }
 
+fn chainTooDeep(n: u16) ParseError!void {
+    if (n > parse_depth_max) return error.InvalidSyntax;
+}
+
 fn parseSum(allocator: std.mem.Allocator, lexer: *Lexer, sql: []const u8, allow_agg: bool) ParseError!*Expr {
     var left = try parseProduct(allocator, lexer, sql, allow_agg);
+    var chain: u16 = 0;
     while (true) {
         const k = (try lexer.peek()).kind;
         const op: ArithOp = switch (k) {
@@ -1268,6 +1314,8 @@ fn parseSum(allocator: std.mem.Allocator, lexer: *Lexer, sql: []const u8, allow_
             else => return left,
         };
         _ = try lexer.next();
+        chain += 1;
+        try chainTooDeep(chain);
         const right = try parseProduct(allocator, lexer, sql, allow_agg);
         left = try allocVal(allocator, .{ .binary = .{ .op = op, .left = left, .right = right } });
     }
@@ -1275,6 +1323,7 @@ fn parseSum(allocator: std.mem.Allocator, lexer: *Lexer, sql: []const u8, allow_
 
 fn parseProduct(allocator: std.mem.Allocator, lexer: *Lexer, sql: []const u8, allow_agg: bool) ParseError!*Expr {
     var left = try parsePrefix(allocator, lexer, sql, allow_agg);
+    var chain: u16 = 0;
     while (true) {
         const k = (try lexer.peek()).kind;
         const op: ArithOp = switch (k) {
@@ -1284,18 +1333,32 @@ fn parseProduct(allocator: std.mem.Allocator, lexer: *Lexer, sql: []const u8, al
             else => return left,
         };
         _ = try lexer.next();
+        chain += 1;
+        try chainTooDeep(chain);
         const right = try parsePrefix(allocator, lexer, sql, allow_agg);
         left = try allocVal(allocator, .{ .binary = .{ .op = op, .left = left, .right = right } });
     }
 }
 
 fn parsePrefix(allocator: std.mem.Allocator, lexer: *Lexer, sql: []const u8, allow_agg: bool) ParseError!*Expr {
-    if ((try lexer.peek()).kind == .minus) {
+    parse_depth += 1;
+    defer parse_depth -= 1;
+    if (parse_depth > parse_depth_max) return error.InvalidSyntax;
+    const sign = (try lexer.peek()).kind;
+    if (sign == .plus) {
         _ = try lexer.next();
+        return parsePrefix(allocator, lexer, sql, allow_agg);
+    }
+    if (sign == .minus) {
+        _ = try lexer.next();
+        if ((try lexer.peek()).kind == .number) {
+            const tok = try lexer.next();
+            return allocVal(allocator, .{ .literal = try numberLiteral(tok, sql, true) });
+        }
         const arg = try parsePrefix(allocator, lexer, sql, allow_agg);
         if (arg.* == .literal) {
             switch (arg.literal) {
-                .int => |v| arg.literal = .{ .int = -v },
+                .int => |v| arg.literal = .{ .int = std.math.negate(v) catch return error.InvalidNumber },
                 .float => |v| arg.literal = .{ .float = -v },
                 else => return allocVal(allocator, .{ .unary_minus = arg }),
             }
@@ -1307,6 +1370,9 @@ fn parsePrefix(allocator: std.mem.Allocator, lexer: *Lexer, sql: []const u8, all
 }
 
 fn parseAtom(allocator: std.mem.Allocator, lexer: *Lexer, sql: []const u8, allow_agg: bool) ParseError!*Expr {
+    parse_depth += 1;
+    defer parse_depth -= 1;
+    if (parse_depth > parse_depth_max) return error.InvalidSyntax;
     const t = try lexer.next();
     switch (t.kind) {
         .number => return allocVal(allocator, .{ .literal = try parseNumber(t.slice(sql)) }),
@@ -1619,12 +1685,21 @@ fn parseScalarItem(lexer: *Lexer, sql: []const u8, allocator: std.mem.Allocator,
         },
         .coalesce => {
             _ = try expect(lexer, .comma);
-            const second = try lexer.next();
+            const second = try lexer.peek();
             switch (second.kind) {
-                .ident => coalesce_col = second.slice(sql),
-                .number => coalesce_lit = try parseNumber(second.slice(sql)),
-                .string => coalesce_lit = .{ .string = try unescape(allocator, unquote(sql, second)) },
-                .null => coalesce_lit = .null,
+                .plus, .minus, .number => coalesce_lit = try parseSignedNumber(lexer, sql),
+                .ident => {
+                    _ = try lexer.next();
+                    coalesce_col = second.slice(sql);
+                },
+                .string => {
+                    const tok = try lexer.next();
+                    coalesce_lit = .{ .string = try unescape(allocator, unquote(sql, tok)) };
+                },
+                .null => {
+                    _ = try lexer.next();
+                    coalesce_lit = .null;
+                },
                 else => return error.InvalidSyntax,
             }
         },
@@ -1643,18 +1718,21 @@ fn parseScalarItem(lexer: *Lexer, sql: []const u8, allocator: std.mem.Allocator,
 }
 
 fn parseCaseValue(lexer: *Lexer, sql: []const u8, allocator: std.mem.Allocator) ParseError!CaseValue {
-    const t = try lexer.next();
-    return switch (t.kind) {
+    const t = try lexer.peek();
+    if (t.kind == .plus or t.kind == .minus or t.kind == .number) {
+        return .{ .literal = try parseSignedNumber(lexer, sql) };
+    }
+    const got = try lexer.next();
+    return switch (got.kind) {
         .null => .null,
-        .number => .{ .literal = try parseNumber(t.slice(sql)) },
-        .string => .{ .literal = .{ .string = try unescape(allocator, unquote(sql, t)) } },
+        .string => .{ .literal = .{ .string = try unescape(allocator, unquote(sql, got)) } },
         .ident => blk: {
             if ((try lexer.peek()).kind == .dot) {
                 _ = try lexer.next();
                 const rest = try expect(lexer, .ident);
-                break :blk .{ .column = sql[t.start .. rest.start + rest.len] };
+                break :blk .{ .column = sql[got.start .. rest.start + rest.len] };
             }
-            break :blk .{ .column = t.slice(sql) };
+            break :blk .{ .column = got.slice(sql) };
         },
         else => error.InvalidSyntax,
     };
@@ -1703,9 +1781,15 @@ pub fn parsePredicate(allocator: std.mem.Allocator, text: []const u8) !*BoolExpr
 }
 
 fn parseOr(allocator: std.mem.Allocator, lexer: *Lexer, sql: []const u8, allow_agg: bool) ParseError!*BoolExpr {
+    parse_depth += 1;
+    defer parse_depth -= 1;
+    if (parse_depth > parse_depth_max) return error.InvalidSyntax;
     var left = try parseAnd(allocator, lexer, sql, allow_agg);
+    var chain: u16 = 0;
     while ((try lexer.peek()).kind == .@"or") {
         _ = try lexer.next();
+        chain += 1;
+        try chainTooDeep(chain);
         const right = try parseAnd(allocator, lexer, sql, allow_agg);
         left = try allocExpr(allocator, .{ .@"or" = .{ .left = left, .right = right } });
     }
@@ -1714,8 +1798,11 @@ fn parseOr(allocator: std.mem.Allocator, lexer: *Lexer, sql: []const u8, allow_a
 
 fn parseAnd(allocator: std.mem.Allocator, lexer: *Lexer, sql: []const u8, allow_agg: bool) ParseError!*BoolExpr {
     var left = try parsePrimary(allocator, lexer, sql, allow_agg);
+    var chain: u16 = 0;
     while ((try lexer.peek()).kind == .@"and") {
         _ = try lexer.next();
+        chain += 1;
+        try chainTooDeep(chain);
         const right = try parsePrimary(allocator, lexer, sql, allow_agg);
         left = try allocExpr(allocator, .{ .@"and" = .{ .left = left, .right = right } });
     }
@@ -1733,10 +1820,17 @@ fn parseExists(allocator: std.mem.Allocator, lexer: *Lexer, sql: []const u8, neg
 
 fn parsePrimary(allocator: std.mem.Allocator, lexer: *Lexer, sql: []const u8, allow_agg: bool) ParseError!*BoolExpr {
     if ((try lexer.peek()).kind == .not) {
-        const saved = lexer.*;
-        _ = try lexer.next();
-        if ((try lexer.peek()).kind == .exists) return parseExists(allocator, lexer, sql, true);
-        lexer.* = saved;
+        var chain: u16 = 0;
+        while ((try lexer.peek()).kind == .not) {
+            _ = try lexer.next();
+            chain += 1;
+            try chainTooDeep(chain);
+        }
+        if ((try lexer.peek()).kind == .exists) return parseExists(allocator, lexer, sql, chain % 2 == 1);
+        var inner = try parsePrimary(allocator, lexer, sql, allow_agg);
+        var i: u16 = 0;
+        while (i < chain) : (i += 1) inner = try allocExpr(allocator, .{ .@"not" = inner });
+        return inner;
     }
     if ((try lexer.peek()).kind == .exists) return parseExists(allocator, lexer, sql, false);
     if ((try lexer.peek()).kind == .lparen) {
@@ -1805,10 +1899,19 @@ fn parsePredFromLeft(
     if (kind == .like) {
         const pat = try expect(lexer, .string);
         const pattern = try unescape(allocator, unquote(sql, pat));
+        var escape: u8 = 0;
+        if ((try lexer.peek()).kind == .ident and eqlKw((try lexer.peek()).slice(sql), "escape")) {
+            _ = try lexer.next();
+            const esc = try expect(lexer, .string);
+            const text = try unescape(allocator, unquote(sql, esc));
+            if (text.len != 1) return error.InvalidSyntax;
+            escape = text[0];
+        }
         return allocExpr(allocator, .{ .like = .{
             .left = try exprToCmpLeft(left_e),
             .pattern = pattern,
             .negated = negated,
+            .escape = escape,
         } });
     }
     if (kind == .in) {
@@ -1878,11 +1981,39 @@ fn parsePredFromLeft(
 }
 
 fn parseLiteralToken(lexer: *Lexer, sql: []const u8, allocator: std.mem.Allocator) ParseError!Literal {
-    const lit_tok = try lexer.next();
-    return switch (lit_tok.kind) {
-        .number => try parseNumber(lit_tok.slice(sql)),
-        .string => .{ .string = try unescape(allocator, unquote(sql, lit_tok)) },
+    const lit_tok = try lexer.peek();
+    if (lit_tok.kind == .plus or lit_tok.kind == .minus or lit_tok.kind == .number) {
+        return parseSignedNumber(lexer, sql);
+    }
+    const got = try lexer.next();
+    return switch (got.kind) {
+        .string => .{ .string = try unescape(allocator, unquote(sql, got)) },
         .null => .null,
+        else => error.InvalidSyntax,
+    };
+}
+
+fn parseSignedNumber(lexer: *Lexer, sql: []const u8) Error!Literal {
+    var neg = false;
+    var tok = try lexer.next();
+    if (tok.kind == .plus or tok.kind == .minus) {
+        neg = tok.kind == .minus;
+        tok = try lexer.next();
+    }
+    if (tok.kind != .number) return error.InvalidSyntax;
+    return numberLiteral(tok, sql, neg);
+}
+
+fn numberLiteral(tok: Token, sql: []const u8, neg: bool) Error!Literal {
+    const text = tok.slice(sql);
+    if (neg and std.mem.eql(u8, text, "9223372036854775808")) {
+        return .{ .int = std.math.minInt(i64) };
+    }
+    const lit = try parseNumber(text);
+    if (!neg) return lit;
+    return switch (lit) {
+        .int => |v| .{ .int = std.math.negate(v) catch return error.InvalidNumber },
+        .float => |v| .{ .float = -v },
         else => error.InvalidSyntax,
     };
 }
@@ -2391,7 +2522,7 @@ fn parseDelete(allocator: std.mem.Allocator, lexer: *Lexer, sql: []const u8) !De
 fn parseAssignValue(lexer: *Lexer, sql: []const u8, allocator: std.mem.Allocator) !AssignValue {
     const tok = try lexer.peek();
     switch (tok.kind) {
-        .number, .string, .null => return .{ .literal = try parseLiteralToken(lexer, sql, allocator) },
+        .plus, .minus, .number, .string, .null => return .{ .literal = try parseLiteralToken(lexer, sql, allocator) },
         .ident => return .{ .column = try parseQualName(lexer, sql) },
         else => return error.InvalidSyntax,
     }
@@ -2565,6 +2696,9 @@ fn parseAlterTable(lexer: *Lexer, sql: []const u8) !AlterTable {
 }
 
 fn parseQuery(allocator: std.mem.Allocator, lexer: *Lexer, sql: []const u8, stop: Kind) !Query {
+    parse_depth += 1;
+    defer parse_depth -= 1;
+    if (parse_depth > parse_depth_max) return error.InvalidSyntax;
     if ((try lexer.peek()).kind == .with) return parseWith(allocator, lexer, sql, stop);
     if ((try lexer.peek()).kind == .values) return parseValues(allocator, lexer, sql, stop);
     return parseSelect(allocator, lexer, sql, stop);
@@ -3275,7 +3409,7 @@ fn unescape(allocator: std.mem.Allocator, inner: []const u8) ![]const u8 {
 }
 
 fn parseNumber(s: []const u8) Error!Literal {
-    if (std.mem.indexOfScalar(u8, s, '.') != null) {
+    if (std.mem.indexOfAny(u8, s, ".eE") != null) {
         const v = std.fmt.parseFloat(f64, s) catch return error.InvalidNumber;
         return .{ .float = v };
     }
@@ -3377,6 +3511,7 @@ fn exprRefsOuter(expr: *const BoolExpr, inner: []const []const u8, outer: []cons
         .in_query => |p| leftRefsOuter(p.left, inner, outer) or isCorrelatedTo(p.query, inner, outer),
         .cmp_query => |p| valueRefsOuter(p.left, inner, outer) or isCorrelatedTo(p.query, inner, outer),
         .exists => |p| isCorrelatedTo(p.query, inner, outer),
+        .@"not" => |inner_e| exprRefsOuter(inner_e, inner, outer),
         .@"and", .@"or" => |b| exprRefsOuter(b.left, inner, outer) or exprRefsOuter(b.right, inner, outer),
     };
 }
@@ -3545,6 +3680,7 @@ fn exprUsesTable(expr: *const BoolExpr, name: []const u8) bool {
         .cmp_query => |p| usesTableName(p.query, name),
         .exists => |p| usesTableName(p.query, name),
         .cmp => |c| valueUsesTable(c.left, name) or valueUsesTable(c.right, name),
+        .@"not" => |inner| exprUsesTable(inner, name),
         .@"and", .@"or" => |b| exprUsesTable(b.left, name) or exprUsesTable(b.right, name),
         else => false,
     };
@@ -3903,6 +4039,35 @@ test "parse CASE LIKE IN BETWEEN NULL UNION" {
     try std.testing.expectEqual(@as(usize, 0), uo.union_right.?.order_by.len);
     try std.testing.expect(uo.union_right.?.limit == null);
     try std.testing.expectEqual(@as(usize, 0), uo.union_right.?.union_right.?.order_by.len);
+}
+
+test "numeric literals keep a sign and an exponent" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const shown = try parse(a, "SELECT 1e-05, -2.5E+1, +3, 1E2");
+    try std.testing.expectApproxEqAbs(@as(f64, 0.00001), shown.items[0].literal.value.float, 1e-18);
+    try std.testing.expectApproxEqAbs(@as(f64, -25), shown.items[1].literal.value.float, 1e-12);
+    try std.testing.expectEqual(@as(i64, 3), shown.items[2].literal.value.int);
+    try std.testing.expectApproxEqAbs(@as(f64, 100), shown.items[3].literal.value.float, 1e-12);
+
+    const inn = try parse(a, "SELECT * FROM t WHERE x IN (-1, 6, 1e-05, -1.5e2, -9223372036854775808)");
+    const vals = inn.where.?.in_list.values;
+    try std.testing.expectEqual(@as(usize, 5), vals.len);
+    try std.testing.expectEqual(@as(i64, -1), vals[0].int);
+    try std.testing.expectEqual(@as(i64, 6), vals[1].int);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.00001), vals[2].float, 1e-18);
+    try std.testing.expectApproxEqAbs(@as(f64, -150), vals[3].float, 1e-12);
+    try std.testing.expectEqual(std.math.minInt(i64), vals[4].int);
+
+    const bet = try parse(a, "SELECT * FROM t WHERE x BETWEEN -1e-05 AND 6");
+    try std.testing.expectApproxEqAbs(@as(f64, -0.00001), bet.where.?.between.lo.float, 1e-18);
+    try std.testing.expectEqual(@as(i64, 6), bet.where.?.between.hi.int);
+
+    const arm = try parse(a, "SELECT CASE WHEN x > 0 THEN -1e-05 ELSE +2 END FROM t");
+    try std.testing.expectApproxEqAbs(@as(f64, -0.00001), arm.items[0].case.arms[0].then.literal.float, 1e-18);
+    try std.testing.expectEqual(@as(i64, 2), arm.items[0].case.else_value.literal.int);
 }
 
 test "split statements keeps a semicolon inside a string" {

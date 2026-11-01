@@ -32,7 +32,7 @@ pub const CancelState = struct {
     flag: std.atomic.Value(u8) = .init(0),
     /// When non-zero, the Nth `checkCancel` of this statement sets the flag.
     after: u32 = 0,
-    checks: u32 = 0,
+    checks: std.atomic.Value(u32) = .init(0),
     /// Awake-clock nanoseconds. 0 means no deadline.
     deadline_ns: i128 = 0,
     io: std.Io = undefined,
@@ -41,23 +41,36 @@ pub const CancelState = struct {
 
 threadlocal var bound_cancel: ?*CancelState = null;
 threadlocal var bound_quiet: bool = false;
+threadlocal var cancel_tick: u32 = 0;
+threadlocal var cancel_seen: bool = false;
 
 pub fn bindCancel(state: ?*CancelState) void {
     bound_cancel = state;
+    cancel_seen = false;
     if (state == null) bound_quiet = false;
 }
 
 pub fn checkCancel() !void {
     const st = bound_cancel orelse return;
     if (!bound_quiet) {
-        st.checks += 1;
-        if (st.after != 0 and st.checks >= st.after) st.flag.store(1, .release);
+        const n = st.checks.fetchAdd(1, .monotonic) + 1;
+        if (st.after != 0 and n >= st.after) st.flag.store(1, .release);
         if (st.deadline_ns != 0 and st.has_io) {
             const now = std.Io.Clock.Timestamp.now(st.io, .awake).raw.toNanoseconds();
             if (now >= st.deadline_ns) st.flag.store(1, .release);
         }
     }
-    if (st.flag.load(.acquire) != 0) return error.QueryCanceled;
+    if (st.flag.load(.acquire) != 0) {
+        cancel_seen = true;
+        return error.QueryCanceled;
+    }
+}
+
+fn pollCancel() !void {
+    if (cancel_seen) return error.QueryCanceled;
+    cancel_tick +%= 1;
+    if (cancel_tick & 16383 != 0) return;
+    try checkCancel();
 }
 
 pub fn execute(
@@ -535,6 +548,7 @@ fn coalesceColumns(allocator: std.mem.Allocator, left: Column, right: Column, na
         .len = left.len,
         .decimal_precision = left.decimal_precision,
         .decimal_scale = left.decimal_scale,
+        .logical_date = left.logical_date or right.logical_date,
     };
     const picks = try allocator.alloc(CoalescePick, left.len);
     defer allocator.free(picks);
@@ -668,6 +682,17 @@ fn hconcat(allocator: std.mem.Allocator, left: Batch, right: Batch) !Batch {
 
 const JoinRef = struct { idx: usize, present: bool };
 
+fn rowBytes(b: Batch) usize {
+    if (b.len == 0) return 1;
+    return @max(1, spill.batchBytes(b) / b.len);
+}
+
+fn admitJoin(used: *usize, cost: usize) !void {
+    const cap = spill.memoryCap();
+    if (cost > cap or used.* > cap - cost) return error.OutOfMemory;
+    used.* += cost;
+}
+
 fn hashJoin(
     allocator: std.mem.Allocator,
     left: Batch,
@@ -680,6 +705,8 @@ fn hashJoin(
 ) !Batch {
     var left_rows: std.ArrayList(JoinRef) = .empty;
     var right_rows: std.ArrayList(JoinRef) = .empty;
+    var join_bytes: usize = 0;
+    const join_cost = rowBytes(left) + rowBytes(right);
 
     switch (kind) {
         .inner, .left, .full => {
@@ -707,7 +734,8 @@ fn hashJoin(
                 const unmatched = rowHasNullKey(left, row, left_idxs);
                 if (unmatched) {
                     if (kind == .inner) continue;
-                    try left_rows.append(allocator, .{ .idx = row, .present = true });
+                    try admitJoin(&join_bytes, join_cost);
+            try left_rows.append(allocator, .{ .idx = row, .present = true });
                     try right_rows.append(allocator, .{ .idx = 0, .present = false });
                     continue;
                 }
@@ -715,12 +743,14 @@ fn hashJoin(
                 defer allocator.free(key);
                 if (map.get(key)) |list| {
                     for (list.items) |rrow| {
-                        try left_rows.append(allocator, .{ .idx = row, .present = true });
+                        try admitJoin(&join_bytes, join_cost);
+            try left_rows.append(allocator, .{ .idx = row, .present = true });
                         try right_rows.append(allocator, .{ .idx = rrow, .present = true });
                         if (used.len > 0) used[rrow] = 1;
                     }
                 } else if (kind != .inner) {
-                    try left_rows.append(allocator, .{ .idx = row, .present = true });
+                    try admitJoin(&join_bytes, join_cost);
+            try left_rows.append(allocator, .{ .idx = row, .present = true });
                     try right_rows.append(allocator, .{ .idx = 0, .present = false });
                 }
             }
@@ -728,7 +758,8 @@ fn hashJoin(
                 row = 0;
                 while (row < right.len) : (row += 1) {
                     if (used.len > 0 and used[row] != 0) continue;
-                    try left_rows.append(allocator, .{ .idx = 0, .present = false });
+                    try admitJoin(&join_bytes, join_cost);
+            try left_rows.append(allocator, .{ .idx = 0, .present = false });
                     try right_rows.append(allocator, .{ .idx = row, .present = true });
                 }
             }
@@ -751,7 +782,8 @@ fn hashJoin(
             row = 0;
             while (row < right.len) : (row += 1) {
                 if (rowHasNullKey(right, row, right_idxs)) {
-                    try left_rows.append(allocator, .{ .idx = 0, .present = false });
+                    try admitJoin(&join_bytes, join_cost);
+            try left_rows.append(allocator, .{ .idx = 0, .present = false });
                     try right_rows.append(allocator, .{ .idx = row, .present = true });
                     continue;
                 }
@@ -759,11 +791,13 @@ fn hashJoin(
                 defer allocator.free(key);
                 if (map.get(key)) |list| {
                     for (list.items) |lrow| {
-                        try left_rows.append(allocator, .{ .idx = lrow, .present = true });
+                        try admitJoin(&join_bytes, join_cost);
+            try left_rows.append(allocator, .{ .idx = lrow, .present = true });
                         try right_rows.append(allocator, .{ .idx = row, .present = true });
                     }
                 } else {
-                    try left_rows.append(allocator, .{ .idx = 0, .present = false });
+                    try admitJoin(&join_bytes, join_cost);
+            try left_rows.append(allocator, .{ .idx = 0, .present = false });
                     try right_rows.append(allocator, .{ .idx = row, .present = true });
                 }
             }
@@ -1027,6 +1061,7 @@ fn applyWindows(allocator: std.mem.Allocator, input: Batch, query: sql.Query) !B
         if (item == .window) n_win += 1;
     }
     if (n_win == 0) return input;
+    if (spill.batchBytes(input) > spill.memoryCap()) return error.OutOfMemory;
     const columns = try allocator.alloc(Column, input.columns.len + n_win);
     @memcpy(columns[0..input.columns.len], input.columns);
     var i = input.columns.len;
@@ -1048,7 +1083,9 @@ fn applyWindows(allocator: std.mem.Allocator, input: Batch, query: sql.Query) !B
             i += 1;
         }
     }
-    return .{ .columns = columns, .len = input.len };
+    const out: Batch = .{ .columns = columns, .len = input.len };
+    if (spill.batchBytes(out) > spill.memoryCap()) return error.OutOfMemory;
+    return out;
 }
 
 fn windowName(allocator: std.mem.Allocator, w: sql.Window) ![]const u8 {
@@ -1117,7 +1154,7 @@ fn partitionRows(
 fn sortPartition(input: Batch, rows: []usize, keys: []const sql.OrderBy) !void {
     if (keys.len == 0 or rows.len <= 1) return;
     for (keys) |ob| _ = try input.lookup(ob.column);
-    std.mem.sort(usize, rows, SortCtx{ .batch = input, .keys = keys }, SortCtx.lessThan);
+    try sortChecked(rows, SortCtx{ .batch = input, .keys = keys });
 }
 
 fn orderKeysEqual(input: Batch, keys: []const sql.OrderBy, a: usize, b: usize) bool {
@@ -1161,9 +1198,25 @@ fn rowsBoundRaw(len: usize, i: usize, bound: sql.FrameBound) isize {
         .unbounded_preceding => 0,
         .unbounded_following => last,
         .current_row => ii,
-        .preceding => |n| ii - @as(isize, @intCast(n)),
-        .following => |n| ii + @as(isize, @intCast(n)),
+        .preceding => |n| precedingBound(ii, n),
+        .following => |n| followingBound(ii, last, n),
     };
+}
+
+fn precedingBound(ii: isize, n: u64) isize {
+    if (n > std.math.maxInt(isize)) return std.math.minInt(isize);
+    const off: isize = @intCast(n);
+    const r = @subWithOverflow(ii, off);
+    if (r[1] != 0) return std.math.minInt(isize);
+    return r[0];
+}
+
+fn followingBound(ii: isize, last: isize, n: u64) isize {
+    if (n > std.math.maxInt(isize)) return last;
+    const off: isize = @intCast(n);
+    const r = @addWithOverflow(ii, off);
+    if (r[1] != 0) return last;
+    return r[0];
 }
 
 fn rowsFrameSpan(len: usize, i: usize, frame: sql.WindowFrame) FrameSpan {
@@ -1183,13 +1236,18 @@ fn orderedF64(col: Column, row: usize, desc: bool) !f64 {
     return if (desc) -v else v;
 }
 
+fn rangeOffset(n: u64) ?f64 {
+    if (n > (1 << 53)) return null;
+    return @floatFromInt(n);
+}
+
 fn rangeEdgeValue(bound: sql.FrameBound, curr: f64) f64 {
     return switch (bound) {
         .unbounded_preceding => -std.math.inf(f64),
         .unbounded_following => std.math.inf(f64),
         .current_row => curr,
-        .preceding => |n| curr - @as(f64, @floatFromInt(n)),
-        .following => |n| curr + @as(f64, @floatFromInt(n)),
+        .preceding => |n| if (rangeOffset(n)) |d| curr - d else -std.math.inf(f64),
+        .following => |n| if (rangeOffset(n)) |d| curr + d else std.math.inf(f64),
     };
 }
 
@@ -1352,6 +1410,7 @@ fn evalLagLead(allocator: std.mem.Allocator, input: Batch, w: sql.Window, groups
         .len = n,
         .decimal_precision = src.decimal_precision,
         .decimal_scale = src.decimal_scale,
+        .logical_date = src.logical_date,
     };
     if (n == 0) return dst;
     try allocTyped(allocator, &dst, n);
@@ -1485,7 +1544,8 @@ fn evalWindow(allocator: std.mem.Allocator, input: Batch, w: sql.Window) !Column
                     for (g) |orig| snaps[orig] = state;
                 }
             }
-            const template = snaps[0];
+            var template = snaps[0];
+            for (snaps) |st| widenIntegerSum(&template, st);
             var col = try finalizeAgg(allocator, template, src, name, n);
             var row: usize = 0;
             while (row < n) : (row += 1) {
@@ -1959,6 +2019,9 @@ fn executeCapped(
     if (query.needsAgg() and query.group_by.len == 0 and query.grouping_sets.len == 0) {
         return executeGlobalAgg(allocator, t, files, query, fallback_schema, stats, wanted, vec_size);
     }
+    if (query.group_by.len > 1 and dictTextShape(query)) {
+        if (try executeMultiDictAgg(allocator, t, files, query, stats, wanted, vec_size)) |batch| return batch;
+    }
     if (hashAggFast(query)) {
         return executeHashAgg(allocator, t, files, query, fallback_schema, stats, wanted, vec_size);
     }
@@ -1991,6 +2054,7 @@ fn executeCapped(
         .part_writers = .{null} ** spill.partition_count,
         .stats = stats,
     };
+    errdefer ctx.closeParts() catch {};
 
     for (files) |file| {
         try checkCancel();
@@ -2136,14 +2200,16 @@ const CapCtx = struct {
             return;
         }
 
+        var row: usize = 0;
+        const add = spill.batchBytes(vec);
+        if (self.work_bytes + add > self.cap) try self.spillWork();
         if (self.grow == null) {
             self.grow = try spill.Grow.init(self.work_aa.allocator(), self.metas);
         }
-        var row: usize = 0;
         while (row < vec.len) : (row += 1) {
             try self.grow.?.appendBatch(vec, row);
         }
-        self.work_bytes += spill.batchBytes(vec);
+        self.work_bytes += add;
         _ = self.vec_aa.reset(.retain_capacity);
 
         if (self.work_bytes > self.cap) {
@@ -2326,6 +2392,34 @@ fn hashAggFast(query: sql.Query) bool {
     return true;
 }
 
+/// Several dictionary text keys, plus count/sum/avg/min/max of numbers.
+/// The scan groups by dictionary index and turns an index into text once per group.
+fn dictTextShape(query: sql.Query) bool {
+    if (query.where != null or query.group_by.len == 0 or query.grouping_sets.len != 0 or query.hasWindow()) return false;
+    if (aggIsDistinct(query)) return false;
+    for (query.items) |item| {
+        switch (item) {
+            .column => |c| {
+                var found = false;
+                for (query.group_by) |g| if (colSame(g, c.name)) {
+                    found = true;
+                };
+                if (!found) return false;
+            },
+            .grouping => {},
+            .agg => |agg| {
+                if (agg.kind == .count and agg.arg == null) continue;
+                switch (agg.kind) {
+                    .sum, .avg, .min, .max => if (agg.arg == null) return false,
+                    else => return false,
+                }
+            },
+            else => return false,
+        }
+    }
+    return true;
+}
+
 const SimplePred = struct {
     name: []const u8,
     op: sql.CmpOp,
@@ -2377,6 +2471,55 @@ fn cmpI64(op: sql.CmpOp, v: i64, lit: i64) bool {
     };
 }
 
+fn cmpBytes(op: sql.CmpOp, a: []const u8, b: []const u8) bool {
+    const ord = std.mem.order(u8, a, b);
+    return switch (op) {
+        .eq => ord == .eq,
+        .ne => ord != .eq,
+        .lt => ord == .lt,
+        .le => ord != .gt,
+        .gt => ord == .gt,
+        .ge => ord != .lt,
+    };
+}
+
+fn textPredKeep(pred: ScanPred, s: []const u8) ?bool {
+    const hit: bool = switch (pred.form) {
+        .cmp => switch (pred.lit) {
+            .string => |lit| cmpBytes(pred.op, s, lit),
+            .null => return false,
+            else => return null,
+        },
+        .inset => blk: {
+            var saw_null = false;
+            var any = false;
+            for (pred.values) |v| switch (v) {
+                .null => saw_null = true,
+                .string => |lit| if (std.mem.eql(u8, s, lit)) {
+                    any = true;
+                },
+                else => return null,
+            };
+            if (saw_null and pred.negated) return false;
+            break :blk any;
+        },
+        .between => blk: {
+            if (pred.lo == .null or pred.hi == .null) return false;
+            const lo = switch (pred.lo) {
+                .string => |x| x,
+                else => return null,
+            };
+            const hi = switch (pred.hi) {
+                .string => |x| x,
+                else => return null,
+            };
+            break :blk std.mem.order(u8, s, lo) != .lt and std.mem.order(u8, s, hi) != .gt;
+        },
+        .like => likeMatch(s, pred.pattern, pred.escape),
+    };
+    return if (pred.negated) !hit else hit;
+}
+
 fn cmpF64(op: sql.CmpOp, v: f64, lit: f64) bool {
     return switch (op) {
         .eq => v == lit,
@@ -2388,17 +2531,402 @@ fn cmpF64(op: sql.CmpOp, v: f64, lit: f64) bool {
     };
 }
 
-fn predKeepI64(pred: ?SimplePred, v: i64) bool {
-    const p = pred orelse return true;
-    const lit = switch (p.lit) {
+const ScanPred = struct {
+    name: []const u8,
+    form: enum { cmp, inset, between, like },
+    negated: bool = false,
+    op: sql.CmpOp = .eq,
+    lit: sql.Literal = .null,
+    values: []const sql.Literal = &.{},
+    lo: sql.Literal = .null,
+    hi: sql.Literal = .null,
+    pattern: []const u8 = &.{},
+    escape: u8 = 0,
+};
+
+fn scanPred(expr: *const sql.BoolExpr) ?ScanPred {
+    switch (expr.*) {
+        .@"not" => |inner| {
+            var pred = scanPred(inner) orelse return null;
+            pred.negated = !pred.negated;
+            return pred;
+        },
+        .cmp => {
+            const s = simplePred(expr) orelse return null;
+            return .{ .name = s.name, .form = .cmp, .op = s.op, .lit = s.lit };
+        },
+        .in_list => |p| {
+            const name = switch (p.left) {
+                .column => |n| n,
+                .agg => return null,
+            };
+            return .{
+                .name = name,
+                .form = .inset,
+                .negated = p.negated,
+                .values = p.values,
+            };
+        },
+        .between => |b| {
+            const name = switch (b.left) {
+                .column => |n| n,
+                .agg => return null,
+            };
+            return .{
+                .name = name,
+                .form = .between,
+                .negated = b.negated,
+                .lo = b.lo,
+                .hi = b.hi,
+            };
+        },
+        .like => |p| {
+            const name = switch (p.left) {
+                .column => |n| n,
+                .agg => return null,
+            };
+            return .{
+                .name = name,
+                .form = .like,
+                .negated = p.negated,
+                .pattern = p.pattern,
+                .escape = p.escape,
+            };
+        },
+        else => return null,
+    }
+}
+
+const ReadyPred = struct {
+    mode: enum { none, all, cmp_i, cmp_f, in_i, in_f, between_i, between_f } = .all,
+    flip: bool = false,
+    op: sql.CmpOp = .eq,
+    bound_i: i64 = 0,
+    bound_f: f64 = 0,
+    lo_i: i64 = 0,
+    hi_i: i64 = 0,
+    lo_f: f64 = 0,
+    hi_f: f64 = 0,
+    ints: []const i64 = &.{},
+    floats: []const f64 = &.{},
+    bits: []u64 = &.{},
+    bit_lo: i64 = 0,
+    bit_n: u64 = 0,
+
+    fn keepI(self: ReadyPred, v: i64) bool {
+        const hit = switch (self.mode) {
+            .none => false,
+            .all => true,
+            .cmp_i => cmpI64(self.op, v, self.bound_i),
+            .cmp_f => cmpF64(self.op, @floatFromInt(v), self.bound_f),
+            .in_i => self.inI(v) or (self.floats.len > 0 and self.inF(@floatFromInt(v))),
+            .in_f => self.inF(@floatFromInt(v)),
+            .between_i => v >= self.lo_i and v <= self.hi_i,
+            .between_f => blk: {
+                const f: f64 = @floatFromInt(v);
+                break :blk f >= self.lo_f and f <= self.hi_f;
+            },
+        };
+        return if (self.flip) !hit else hit;
+    }
+
+    fn keepF(self: ReadyPred, v: f64) bool {
+        const hit = switch (self.mode) {
+            .none => false,
+            .all => true,
+            .cmp_i => cmpF64(self.op, v, @floatFromInt(self.bound_i)),
+            .cmp_f => cmpF64(self.op, v, self.bound_f),
+            .in_i => blk: {
+                const n = exactI64(v) orelse break :blk false;
+                break :blk self.inI(n);
+            },
+            .in_f => self.inF(v),
+            .between_i => v >= @as(f64, @floatFromInt(self.lo_i)) and v <= @as(f64, @floatFromInt(self.hi_i)),
+            .between_f => v >= self.lo_f and v <= self.hi_f,
+        };
+        return if (self.flip) !hit else hit;
+    }
+
+    fn inI(self: ReadyPred, v: i64) bool {
+        if (self.bit_n != 0) {
+            if (v < self.bit_lo) return false;
+            const delta = std.math.sub(i64, v, self.bit_lo) catch return false;
+            if (delta < 0) return false;
+            const d: u64 = @intCast(delta);
+            if (d >= self.bit_n) return false;
+            return (self.bits[@intCast(d >> 6)] >> @intCast(d & 63)) & 1 == 1;
+        }
+        return searchI64(self.ints, v);
+    }
+
+    fn inF(self: ReadyPred, v: f64) bool {
+        return searchF64(self.floats, v);
+    }
+};
+
+fn exactI64(f: f64) ?i64 {
+    if (!std.math.isFinite(f)) return null;
+    if (f < -9223372036854775808.0 or f >= 9223372036854775808.0) return null;
+    const t = @trunc(f);
+    if (t != f) return null;
+    const n: i64 = @intFromFloat(t);
+    if (@as(f64, @floatFromInt(n)) != f) return null;
+    return n;
+}
+
+fn litF64(lit: sql.Literal) ?f64 {
+    return switch (lit) {
+        .int => |n| @floatFromInt(n),
+        .float => |f| if (std.math.isNan(f)) null else f,
+        .string, .null => null,
+    };
+}
+
+fn lessI64(_: void, a: i64, b: i64) bool {
+    return a < b;
+}
+
+fn lessF64(_: void, a: f64, b: f64) bool {
+    return a < b;
+}
+
+fn searchI64(items: []const i64, v: i64) bool {
+    var lo: usize = 0;
+    var hi: usize = items.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (items[mid] == v) return true;
+        if (items[mid] < v) lo = mid + 1 else hi = mid;
+    }
+    return false;
+}
+
+fn searchF64(items: []const f64, v: f64) bool {
+    var lo: usize = 0;
+    var hi: usize = items.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const m = items[mid];
+        if (m == v) return true;
+        if (m < v) lo = mid + 1 else hi = mid;
+    }
+    return false;
+}
+
+fn sortUniqueI64(s: []i64) []i64 {
+    if (s.len == 0) return s;
+    std.mem.sort(i64, s, {}, lessI64);
+    var n: usize = 0;
+    for (s) |v| {
+        if (n == 0 or s[n - 1] != v) {
+            s[n] = v;
+            n += 1;
+        }
+    }
+    return s[0..n];
+}
+
+fn sortUniqueF64(s: []f64) []f64 {
+    if (s.len == 0) return s;
+    std.mem.sort(f64, s, {}, lessF64);
+    var n: usize = 0;
+    for (s) |v| {
+        if (n == 0 or s[n - 1] != v) {
+            s[n] = v;
+            n += 1;
+        }
+    }
+    return s[0..n];
+}
+
+const BitSet = struct { bits: []u64 = &.{}, lo: i64 = 0, n: u64 = 0 };
+
+fn fillBits(alloc: std.mem.Allocator, ints: []const i64) !BitSet {
+    const empty = BitSet{};
+    if (ints.len == 0) return empty;
+    const lo = ints[0];
+    const hi = ints[ints.len - 1];
+    const span = std.math.sub(i64, hi, lo) catch return empty;
+    if (span < 0 or span > 65536) return empty;
+    const nbits: u64 = @intCast(span + 1);
+    const nwords: usize = @intCast((nbits + 63) / 64);
+    const bits = try alloc.alloc(u64, nwords);
+    @memset(bits, 0);
+    for (ints) |v| {
+        const d: u64 = @intCast(v - lo);
+        bits[@intCast(d >> 6)] |= @as(u64, 1) << @intCast(d & 63);
+    }
+    return .{ .bits = bits, .lo = lo, .n = nbits };
+}
+
+fn prepareScan(
+    pred: ScanPred,
+    as_float: bool,
+    wide_int: bool,
+    date_col: bool,
+    alloc: std.mem.Allocator,
+) !?ReadyPred {
+    switch (pred.form) {
+        .cmp => {
+            const sp = SimplePred{ .name = pred.name, .op = pred.op, .lit = pred.lit };
+            if (as_float) {
+                const b = predBoundF64(sp) orelse return null;
+                return .{ .mode = .cmp_f, .flip = pred.negated, .op = pred.op, .bound_f = b };
+            }
+            const b = predBoundI64(sp, date_col) orelse return null;
+            return .{ .mode = .cmp_i, .flip = pred.negated, .op = pred.op, .bound_i = b };
+        },
+        .between => {
+            if (pred.lo == .null or pred.hi == .null) return .{ .mode = .none };
+            if (as_float) {
+                const lo = litF64(pred.lo) orelse return null;
+                const hi = litF64(pred.hi) orelse return null;
+                return .{ .mode = .between_f, .flip = pred.negated, .lo_f = lo, .hi_f = hi };
+            }
+            const lo_i = litExactI64(pred.lo, date_col);
+            const hi_i = litExactI64(pred.hi, date_col);
+            if (lo_i != null and hi_i != null) {
+                return .{ .mode = .between_i, .flip = pred.negated, .lo_i = lo_i.?, .hi_i = hi_i.? };
+            }
+            if (wide_int) return null;
+            const lo = litF64(pred.lo) orelse return null;
+            const hi = litF64(pred.hi) orelse return null;
+            return .{ .mode = .between_f, .flip = pred.negated, .lo_f = lo, .hi_f = hi };
+        },
+        .inset => {
+            var exact: std.ArrayList(i64) = .empty;
+            var fuzzy: std.ArrayList(f64) = .empty;
+            var saw_null = false;
+            for (pred.values) |lit| {
+                switch (lit) {
+                    .null => saw_null = true,
+                    .int => |n| {
+                        if (as_float) try fuzzy.append(alloc, @floatFromInt(n)) else try exact.append(alloc, n);
+                    },
+                    .float => |f| {
+                        if (std.math.isNan(f)) continue;
+                        if (as_float) {
+                            try fuzzy.append(alloc, f);
+                        } else if (exactI64(f)) |n| {
+                            try exact.append(alloc, n);
+                        } else {
+                            if (wide_int or !std.math.isFinite(f)) return null;
+                            try fuzzy.append(alloc, f);
+                        }
+                    },
+                    .string => |s| {
+                        if (!date_col or as_float) return null;
+                        const d = parseIsoDate(s) orelse return null;
+                        try exact.append(alloc, d);
+                    },
+                }
+            }
+            if (saw_null and pred.negated) return .{ .mode = .none };
+            if (exact.items.len == 0 and fuzzy.items.len == 0) {
+                return .{ .mode = if (pred.negated and !saw_null) .all else .none };
+            }
+            const ints = sortUniqueI64(exact.items);
+            const floats = sortUniqueF64(fuzzy.items);
+            if (as_float) {
+                return .{ .mode = .in_f, .flip = pred.negated, .floats = floats };
+            }
+            const bits = try fillBits(alloc, ints);
+            return .{
+                .mode = .in_i,
+                .flip = pred.negated,
+                .ints = ints,
+                .floats = floats,
+                .bits = bits.bits,
+                .bit_lo = bits.lo,
+                .bit_n = bits.n,
+            };
+        },
+        .like => return null,
+    }
+}
+
+fn litExactI64(lit: sql.Literal, date_col: bool) ?i64 {
+    return switch (lit) {
+        .int => |n| n,
+        .float => |f| exactI64(f),
+        .string => |s| if (date_col) parseIsoDate(s) else null,
+        .null => null,
+    };
+}
+
+fn parseIsoDate(s: []const u8) ?i64 {
+    if (s.len != 10 or s[4] != '-' or s[7] != '-') return null;
+    const y = std.fmt.parseInt(i64, s[0..4], 10) catch return null;
+    const m = std.fmt.parseInt(u32, s[5..7], 10) catch return null;
+    const d = std.fmt.parseInt(u32, s[8..10], 10) catch return null;
+    if (m < 1 or m > 12 or d < 1) return null;
+    const dim: u32 = switch (m) {
+        1, 3, 5, 7, 8, 10, 12 => 31,
+        4, 6, 9, 11 => 30,
+        2 => blk: {
+            const leap = @mod(y, 4) == 0 and (@mod(y, 100) != 0 or @mod(y, 400) == 0);
+            break :blk if (leap) @as(u32, 29) else 28;
+        },
+        else => return null,
+    };
+    if (d > dim) return null;
+    return unixDaysFromCivil(y, m, d) catch null;
+}
+
+fn predBoundI64(pred: SimplePred, date_col: bool) ?i64 {
+    return switch (pred.lit) {
         .int => |n| n,
         .float => |f| blk: {
-            if (f < -(1 << 53) or f > (1 << 53)) return true;
+            if (f < -(1 << 53) or f > (1 << 53)) return null;
             break :blk @as(i64, @intFromFloat(f));
         },
-        else => return true,
+        .string => |s| if (date_col) parseIsoDate(s) else null,
+        .null => null,
     };
-    return cmpI64(p.op, v, lit);
+}
+
+fn predBoundF64(pred: SimplePred) ?f64 {
+    return switch (pred.lit) {
+        .int => |n| @floatFromInt(n),
+        .float => |f| f,
+        .string, .null => null,
+    };
+}
+
+fn dictMask(col: NumCol, ready: ReadyPred, as_float: bool, alloc: std.mem.Allocator) ![]u8 {
+    const nd: usize = switch (col.kind) {
+        .i32 => col.i32s.len,
+        .i64 => col.i64s.len,
+        .f32 => col.f32s.len,
+        .f64 => col.f64s.len,
+    };
+    const pass = try alloc.alloc(u8, nd);
+    var i: usize = 0;
+    while (i < nd) : (i += 1) {
+        if (as_float) {
+            const v: f64 = switch (col.kind) {
+                .f64 => if (i >= col.f64s.len) return error.ParquetOpenFailed else col.f64s[i],
+                .f32 => if (i >= col.f32s.len) return error.ParquetOpenFailed else col.f32s[i],
+                .i32 => if (i >= col.i32s.len) return error.ParquetOpenFailed else @floatFromInt(col.i32s[i]),
+                .i64 => if (i >= col.i64s.len) return error.ParquetOpenFailed else @floatFromInt(col.i64s[i]),
+            };
+            pass[i] = if (ready.keepF(v)) 1 else 0;
+        } else {
+            const v: i64 = switch (col.kind) {
+                .i32 => if (i >= col.i32s.len) return error.ParquetOpenFailed else col.i32s[i],
+                .i64 => if (i >= col.i64s.len) return error.ParquetOpenFailed else col.i64s[i],
+                else => return error.ParquetOpenFailed,
+            };
+            pass[i] = if (ready.keepI(v)) 1 else 0;
+        }
+    }
+    return pass;
+}
+
+fn bumpAccs(accs: []NumAcc, cols: []const NumCol, row: usize) !void {
+    for (accs) |*a| {
+        if (a.col) |ci| try takeNum(a, cols[ci], row) else a.count += 1;
+    }
 }
 
 const NumCol = struct {
@@ -2411,6 +2939,11 @@ const NumCol = struct {
     f64s: []const f64 = &.{},
     idx: []const u32 = &.{},
     dict: bool = false,
+    hist: bool = false,
+    is_date: bool = false,
+    is_decimal: bool = false,
+    dec_scale: i32 = 0,
+    dec_prec: i32 = 0,
 
     fn atI64(self: NumCol, i: usize) ?i64 {
         if (arrowIsNull(self.nulls, i)) return null;
@@ -2454,6 +2987,15 @@ fn alignedSlice(comptime T: type, ptr: [*]const u8, n: usize) []const T {
     return p[0..n];
 }
 
+fn numSlice(comptime T: type, alloc: std.mem.Allocator, ptr: [*]const u8, n: usize) ![]const T {
+    if (n == 0) return &.{};
+    if (@intFromPtr(ptr) % @alignOf(T) == 0) return alignedSlice(T, ptr, n);
+    const bytes = n * @sizeOf(T);
+    const raw = try alloc.alloc(u8, bytes);
+    @memcpy(raw, ptr[0..bytes]);
+    return alignedSlice(T, raw.ptr, n);
+}
+
 fn loadDictFixed(comptime T: type, dict: parquet.RowBatch.DictCol, alloc: std.mem.Allocator) ![]T {
     const n: usize = @intCast(dict.dict_count);
     const width = @sizeOf(T);
@@ -2482,29 +3024,57 @@ fn loadNumCol(
     const meta = reader.column(file_col) orelse return error.ParquetOpenFailed;
     const logical = parquet.columnLogical(reader, file_col);
     const lid: parquet.LogicalId = @enumFromInt(logical.id);
-    if (lid == .decimal or lid == .timestamp or lid == .uuid) return null;
+    if (lid == .timestamp or lid == .uuid) return null;
+    const dec = lid == .decimal;
+    if (dec and meta.physical_type != .int32 and meta.physical_type != .int64) return null;
+    const is_date = lid == .date;
     if (rb.columnDictionary(@intCast(picked_i))) |dict| {
         if (dict.offsets != null) return null;
-        const n = dict.indices.len;
-        return switch (meta.physical_type) {
-            .int32 => .{ .n = n, .kind = .i32, .dict = true, .idx = dict.indices, .nulls = dict.nulls, .i32s = try loadDictFixed(i32, dict, alloc) },
-            .int64 => .{ .n = n, .kind = .i64, .dict = true, .idx = dict.indices, .nulls = dict.nulls, .i64s = try loadDictFixed(i64, dict, alloc) },
+        const n: usize = if (dict.histogram) @intCast(dict.nrows) else dict.indices.len;
+        var col: ?NumCol = switch (meta.physical_type) {
+            .int32 => .{ .n = n, .kind = .i32, .dict = true, .hist = dict.histogram, .idx = dict.indices, .nulls = dict.nulls, .i32s = try loadDictFixed(i32, dict, alloc) },
+            .int64 => .{ .n = n, .kind = .i64, .dict = true, .hist = dict.histogram, .idx = dict.indices, .nulls = dict.nulls, .i64s = try loadDictFixed(i64, dict, alloc) },
             .float => .{ .n = n, .kind = .f32, .dict = true, .idx = dict.indices, .nulls = dict.nulls, .f32s = try loadDictFixed(f32, dict, alloc) },
             .double => .{ .n = n, .kind = .f64, .dict = true, .idx = dict.indices, .nulls = dict.nulls, .f64s = try loadDictFixed(f64, dict, alloc) },
             else => null,
         };
+        if (col) |*c| {
+            c.is_date = is_date and (c.kind == .i32 or c.kind == .i64);
+            if (dec) {
+                c.is_decimal = true;
+                c.dec_scale = logical.scale;
+                c.dec_prec = logical.precision;
+            }
+        }
+        return col;
     }
     const vals = rb.columnValues(@intCast(picked_i)) catch return null;
     if (vals.n < 0) return null;
     const n: usize = @intCast(vals.n);
-    if (n == 0) return .{ .n = 0, .kind = .i64 };
-    return switch (meta.physical_type) {
-        .int32 => .{ .n = n, .kind = .i32, .nulls = vals.nulls, .i32s = alignedSlice(i32, vals.ptr, n) },
-        .int64 => .{ .n = n, .kind = .i64, .nulls = vals.nulls, .i64s = alignedSlice(i64, vals.ptr, n) },
-        .float => .{ .n = n, .kind = .f32, .nulls = vals.nulls, .f32s = alignedSlice(f32, vals.ptr, n) },
-        .double => .{ .n = n, .kind = .f64, .nulls = vals.nulls, .f64s = alignedSlice(f64, vals.ptr, n) },
+    if (n == 0) return .{
+        .n = 0,
+        .kind = if (meta.physical_type == .int32) .i32 else .i64,
+        .is_date = is_date,
+        .is_decimal = dec,
+        .dec_scale = if (dec) logical.scale else 0,
+        .dec_prec = if (dec) logical.precision else 0,
+    };
+    var col: ?NumCol = switch (meta.physical_type) {
+        .int32 => .{ .n = n, .kind = .i32, .nulls = vals.nulls, .i32s = try numSlice(i32, alloc, vals.ptr, n) },
+        .int64 => .{ .n = n, .kind = .i64, .nulls = vals.nulls, .i64s = try numSlice(i64, alloc, vals.ptr, n) },
+        .float => .{ .n = n, .kind = .f32, .nulls = vals.nulls, .f32s = try numSlice(f32, alloc, vals.ptr, n) },
+        .double => .{ .n = n, .kind = .f64, .nulls = vals.nulls, .f64s = try numSlice(f64, alloc, vals.ptr, n) },
         else => null,
     };
+    if (col) |*c| {
+        c.is_date = is_date and (c.kind == .i32 or c.kind == .i64);
+        if (dec) {
+            c.is_decimal = true;
+            c.dec_scale = logical.scale;
+            c.dec_prec = logical.precision;
+        }
+    }
+    return col;
 }
 
 fn findPicked(reader: parquet.Reader, picked: []const i32, name: []const u8) ?usize {
@@ -2515,14 +3085,6 @@ fn findPicked(reader: parquet.Reader, picked: []const i32, name: []const u8) ?us
     return null;
 }
 
-fn aggNoExtreme(query: sql.Query) bool {
-    for (query.items) |item| {
-        if (item != .agg) continue;
-        if (item.agg.kind == .min or item.agg.kind == .max) return false;
-    }
-    return true;
-}
-
 fn dictIntAt(col: NumCol, ix: u32) ?i64 {
     return switch (col.kind) {
         .i32 => if (ix >= col.i32s.len) null else col.i32s[ix],
@@ -2531,54 +3093,752 @@ fn dictIntAt(col: NumCol, ix: u32) ?i64 {
     };
 }
 
-fn intLit(lit: sql.Literal) ?i64 {
-    return switch (lit) {
-        .int => |n| n,
-        .float => |f| blk: {
-            if (f < -(1 << 53) or f > (1 << 53)) return null;
-            break :blk @as(i64, @intFromFloat(f));
+const NumAcc = struct {
+    kind: sql.AggKind,
+    col: ?usize,
+    is_float: bool = false,
+    count: u64 = 0,
+    sum_i: i128 = 0,
+    sum_f: f64 = 0,
+    min_i: i64 = 0,
+    max_i: i64 = 0,
+    min_f: f64 = 0,
+    max_f: f64 = 0,
+    seen: bool = false,
+    is_date: bool = false,
+    is_decimal: bool = false,
+    min_d: i128 = 0,
+    max_d: i128 = 0,
+    dec_scale: i32 = 0,
+    dec_prec: i32 = 0,
+};
+
+fn commitNumAcc(st: *AggState, a: NumAcc) !void {
+    switch (a.kind) {
+        .count => st.count += a.count,
+        .sum, .avg => {
+            st.count += a.count;
+            st.inited = true;
+            if (a.is_decimal) {
+                st.is_decimal = true;
+                st.decimal_precision = a.dec_prec;
+                st.decimal_scale = a.dec_scale;
+                st.sum_d = try addI128(st.sum_d, a.sum_i);
+                const scale = pow10i128(a.dec_scale);
+                st.sum_f += @as(f64, @floatFromInt(a.sum_i)) / @as(f64, @floatFromInt(scale));
+            } else if (a.is_float) {
+                st.is_float = true;
+                st.sum_f += a.sum_f;
+            } else {
+                st.sum_w = try addI128(st.sum_w, a.sum_i);
+                st.sum_f = @floatFromInt(st.sum_w);
+            }
         },
+        .min => {
+            if (!a.seen) return;
+            st.count += a.count;
+            if (a.is_date) st.is_date = true;
+            if (a.is_decimal) {
+                st.is_decimal = true;
+                st.decimal_precision = a.dec_prec;
+                st.decimal_scale = a.dec_scale;
+                if (!st.inited or a.min_d < st.min_d) st.min_d = a.min_d;
+                st.inited = true;
+                return;
+            }
+            if (a.is_float) {
+                st.is_float = true;
+                if (!st.inited or a.min_f < st.min_f) st.min_f = a.min_f;
+            } else if (!st.inited or a.min_i < st.min_i) st.min_i = a.min_i;
+            st.inited = true;
+        },
+        .max => {
+            if (!a.seen) return;
+            st.count += a.count;
+            if (a.is_date) st.is_date = true;
+            if (a.is_decimal) {
+                st.is_decimal = true;
+                st.decimal_precision = a.dec_prec;
+                st.decimal_scale = a.dec_scale;
+                if (!st.inited or a.max_d > st.max_d) st.max_d = a.max_d;
+                st.inited = true;
+                return;
+            }
+            if (a.is_float) {
+                st.is_float = true;
+                if (!st.inited or a.max_f > st.max_f) st.max_f = a.max_f;
+            } else if (!st.inited or a.max_i > st.max_i) st.max_i = a.max_i;
+            st.inited = true;
+        },
+    }
+}
+
+fn sumDictI64(idx: []const u32, dict: []const i64) !i128 {
+    if (dict.len == 0 or idx.len == 0) return 0;
+    const n = dict.len;
+    if (n <= 4096 and n * 16 < idx.len) {
+        var counts = [_]u32{0} ** 4096;
+        const p = idx.ptr;
+        var i: usize = 0;
+        const end = idx.len & ~@as(usize, 7);
+        while (i < end) : (i += 8) {
+            if ((i & 65535) == 0) try checkCancel();
+            const k0 = p[i];
+            const k1 = p[i + 1];
+            const k2 = p[i + 2];
+            const k3 = p[i + 3];
+            const k4 = p[i + 4];
+            const k5 = p[i + 5];
+            const k6 = p[i + 6];
+            const k7 = p[i + 7];
+            if (k0 >= n or k1 >= n or k2 >= n or k3 >= n or k4 >= n or k5 >= n or k6 >= n or k7 >= n) {
+                return error.ParquetOpenFailed;
+            }
+            counts[k0] += 1;
+            counts[k1] += 1;
+            counts[k2] += 1;
+            counts[k3] += 1;
+            counts[k4] += 1;
+            counts[k5] += 1;
+            counts[k6] += 1;
+            counts[k7] += 1;
+        }
+        while (i < idx.len) : (i += 1) {
+            const k = p[i];
+            if (k >= n) return error.ParquetOpenFailed;
+            counts[k] += 1;
+        }
+        var sum: i128 = 0;
+        var d: usize = 0;
+        while (d < n) : (d += 1) sum += @as(i128, dict[d]) * @as(i128, counts[d]);
+        return sum;
+    }
+    var s0: i128 = 0;
+    var s1: i128 = 0;
+    var s2: i128 = 0;
+    var s3: i128 = 0;
+    const p = idx.ptr;
+    var i: usize = 0;
+    while (i + 4 <= idx.len) : (i += 4) {
+        if ((i & 65535) == 0) try checkCancel();
+        const a = p[i];
+        const b = p[i + 1];
+        const c = p[i + 2];
+        const e = p[i + 3];
+        if (a >= n or b >= n or c >= n or e >= n) return error.ParquetOpenFailed;
+        s0 += @as(i128, dict[a]);
+        s1 += @as(i128, dict[b]);
+        s2 += @as(i128, dict[c]);
+        s3 += @as(i128, dict[e]);
+    }
+    while (i < idx.len) : (i += 1) {
+        const k = p[i];
+        if (k >= n) return error.ParquetOpenFailed;
+        s0 += @as(i128, dict[k]);
+    }
+    return s0 + s1 + s2 + s3;
+}
+
+fn sumDictI32(idx: []const u32, dict: []const i32) !i128 {
+    if (dict.len == 0 or idx.len == 0) return 0;
+    const n = dict.len;
+    if (n <= 4096 and n * 16 < idx.len) {
+        var counts = [_]u32{0} ** 4096;
+        const p = idx.ptr;
+        var i: usize = 0;
+        const end = idx.len & ~@as(usize, 7);
+        while (i < end) : (i += 8) {
+            if ((i & 65535) == 0) try checkCancel();
+            const k0 = p[i];
+            const k1 = p[i + 1];
+            const k2 = p[i + 2];
+            const k3 = p[i + 3];
+            const k4 = p[i + 4];
+            const k5 = p[i + 5];
+            const k6 = p[i + 6];
+            const k7 = p[i + 7];
+            if (k0 >= n or k1 >= n or k2 >= n or k3 >= n or k4 >= n or k5 >= n or k6 >= n or k7 >= n) {
+                return error.ParquetOpenFailed;
+            }
+            counts[k0] += 1;
+            counts[k1] += 1;
+            counts[k2] += 1;
+            counts[k3] += 1;
+            counts[k4] += 1;
+            counts[k5] += 1;
+            counts[k6] += 1;
+            counts[k7] += 1;
+        }
+        while (i < idx.len) : (i += 1) {
+            const k = p[i];
+            if (k >= n) return error.ParquetOpenFailed;
+            counts[k] += 1;
+        }
+        var sum: i128 = 0;
+        var d: usize = 0;
+        while (d < n) : (d += 1) sum += @as(i128, dict[d]) * @as(i128, counts[d]);
+        return sum;
+    }
+    var s0: i128 = 0;
+    const p = idx.ptr;
+    var i: usize = 0;
+    while (i < idx.len) : (i += 1) {
+        if ((i & 65535) == 0) try checkCancel();
+        const k = p[i];
+        if (k >= n) return error.ParquetOpenFailed;
+        s0 += @as(i128, dict[k]);
+    }
+    return s0;
+}
+
+fn sumI64s(xs: []const i64) !i128 {
+    var s0: i128 = 0;
+    var s1: i128 = 0;
+    var s2: i128 = 0;
+    var s3: i128 = 0;
+    var i: usize = 0;
+    while (i + 4 <= xs.len) : (i += 4) {
+        if ((i & 65535) == 0) try checkCancel();
+        s0 += @as(i128, xs[i]);
+        s1 += @as(i128, xs[i + 1]);
+        s2 += @as(i128, xs[i + 2]);
+        s3 += @as(i128, xs[i + 3]);
+    }
+    while (i < xs.len) : (i += 1) s0 += @as(i128, xs[i]);
+    return s0 + s1 + s2 + s3;
+}
+
+fn sumI32s(xs: []const i32) !i128 {
+    var s0: i128 = 0;
+    var s1: i128 = 0;
+    var s2: i128 = 0;
+    var s3: i128 = 0;
+    var i: usize = 0;
+    while (i + 4 <= xs.len) : (i += 4) {
+        if ((i & 65535) == 0) try checkCancel();
+        s0 += @as(i128, xs[i]);
+        s1 += @as(i128, xs[i + 1]);
+        s2 += @as(i128, xs[i + 2]);
+        s3 += @as(i128, xs[i + 3]);
+    }
+    while (i < xs.len) : (i += 1) s0 += @as(i128, xs[i]);
+    return s0 + s1 + s2 + s3;
+}
+
+fn extremeI64(xs: []const i64, max: bool) !i64 {
+    var m: i64 = xs[0];
+    var i: usize = 1;
+    while (i < xs.len) : (i += 1) {
+        if ((i & 65535) == 0) try checkCancel();
+        const v = xs[i];
+        m = if (max) @max(m, v) else @min(m, v);
+    }
+    return m;
+}
+
+fn extremeI32(xs: []const i32, max: bool) !i32 {
+    var m: i32 = xs[0];
+    var i: usize = 1;
+    while (i < xs.len) : (i += 1) {
+        if ((i & 65535) == 0) try checkCancel();
+        const v = xs[i];
+        m = if (max) @max(m, v) else @min(m, v);
+    }
+    return m;
+}
+
+fn denseValid(nulls: ?[*]const u8, n: usize) bool {
+    const p = nulls orelse return true;
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        if (p[i >> 3] != 0xff) return false;
+    }
+    while (i < n) : (i += 1) {
+        if (arrowIsNull(p, i)) return false;
+    }
+    return true;
+}
+
+fn plainCols(accs: []const NumAcc, cols: []const NumCol) bool {
+    for (accs) |a| {
+        const ci = a.col orelse continue;
+        if (ci >= cols.len) return false;
+        const c = cols[ci];
+        if (c.n == 0 or !denseValid(c.nulls, c.n)) return false;
+        if (c.dict and (a.kind == .min or a.kind == .max)) return false;
+        if (c.dict and c.kind != .i32 and c.kind != .i64) return false;
+        if (c.hist) {
+            const dn: usize = switch (c.kind) {
+                .i64 => c.i64s.len,
+                .i32 => c.i32s.len,
+                else => return false,
+            };
+            if (c.idx.len != dn) return false;
+            continue;
+        }
+        if (c.dict) {
+            if (c.idx.len != c.n) return false;
+            continue;
+        }
+        const got: usize = switch (c.kind) {
+            .i64 => c.i64s.len,
+            .i32 => c.i32s.len,
+            .f64 => c.f64s.len,
+            .f32 => c.f32s.len,
+        };
+        if (got != c.n) return false;
+    }
+    return true;
+}
+
+fn accumPlain(a: *NumAcc, col: NumCol) !void {
+    switch (a.kind) {
+        .count => a.count += col.n,
+        .sum, .avg => {
+            if (col.hist) {
+                var sum: i128 = 0;
+                switch (col.kind) {
+                    .i64 => for (col.i64s, col.idx) |v, k| {
+                        sum += @as(i128, v) * @as(i128, k);
+                    },
+                    .i32 => for (col.i32s, col.idx) |v, k| {
+                        sum += @as(i128, v) * @as(i128, k);
+                    },
+                    else => return error.ParquetOpenFailed,
+                }
+                a.sum_i = try addI128(a.sum_i, sum);
+                a.count += col.n;
+                return;
+            }
+            if (col.dict) {
+                const sum: i128 = switch (col.kind) {
+                    .i64 => try sumDictI64(col.idx, col.i64s),
+                    .i32 => try sumDictI32(col.idx, col.i32s),
+                    else => return error.ParquetOpenFailed,
+                };
+                a.sum_i = try addI128(a.sum_i, sum);
+                a.count += col.n;
+                return;
+            }
+            const sum: i128 = switch (col.kind) {
+                .i64 => try sumI64s(col.i64s),
+                .i32 => try sumI32s(col.i32s),
+                .f64 => {
+                    var s: f64 = 0;
+                    for (col.f64s, 0..) |v, i| {
+                        if ((i & 65535) == 0) try checkCancel();
+                        s += v;
+                    }
+                    a.sum_f += s;
+                    a.count += col.n;
+                    return;
+                },
+                .f32 => {
+                    var s: f64 = 0;
+                    for (col.f32s, 0..) |v, i| {
+                        if ((i & 65535) == 0) try checkCancel();
+                        s += v;
+                    }
+                    a.sum_f += s;
+                    a.count += col.n;
+                    return;
+                },
+            };
+            a.sum_i = try addI128(a.sum_i, sum);
+            a.count += col.n;
+        },
+        .min, .max => {
+            const want_max = a.kind == .max;
+            switch (col.kind) {
+                .i64 => {
+                    const m = try extremeI64(col.i64s, want_max);
+                    if (a.is_decimal) {
+                        const v: i128 = m;
+                        if (!a.seen or (want_max and v > a.max_d) or (!want_max and v < a.min_d)) {
+                            if (want_max) a.max_d = v else a.min_d = v;
+                        }
+                    } else if (!a.seen or (want_max and m > a.max_i) or (!want_max and m < a.min_i)) {
+                        if (want_max) a.max_i = m else a.min_i = m;
+                    }
+                },
+                .i32 => {
+                    const m = try extremeI32(col.i32s, want_max);
+                    const v: i128 = m;
+                    if (a.is_decimal) {
+                        if (!a.seen or (want_max and v > a.max_d) or (!want_max and v < a.min_d)) {
+                            if (want_max) a.max_d = v else a.min_d = v;
+                        }
+                    } else {
+                        const iv: i64 = m;
+                        if (!a.seen or (want_max and iv > a.max_i) or (!want_max and iv < a.min_i)) {
+                            if (want_max) a.max_i = iv else a.min_i = iv;
+                        }
+                    }
+                },
+                .f64 => {
+                    var m: f64 = col.f64s[0];
+                    for (col.f64s[1..], 0..) |v, i| {
+                        if ((i & 65535) == 0) try checkCancel();
+                        m = if (want_max) @max(m, v) else @min(m, v);
+                    }
+                    if (!a.seen or (want_max and m > a.max_f) or (!want_max and m < a.min_f)) {
+                        if (want_max) a.max_f = m else a.min_f = m;
+                    }
+                },
+                .f32 => {
+                    var m: f64 = col.f32s[0];
+                    for (col.f32s[1..], 0..) |v, i| {
+                        if ((i & 65535) == 0) try checkCancel();
+                        const f: f64 = v;
+                        m = if (want_max) @max(m, f) else @min(m, f);
+                    }
+                    if (!a.seen or (want_max and m > a.max_f) or (!want_max and m < a.min_f)) {
+                        if (want_max) a.max_f = m else a.min_f = m;
+                    }
+                },
+            }
+            a.seen = true;
+            a.count += col.n;
+        },
+    }
+}
+
+fn decAt(col: NumCol, row: usize) ?i128 {
+    if (arrowIsNull(col.nulls, row)) return null;
+    if (col.dict) {
+        const ix = col.idx[row];
+        return switch (col.kind) {
+            .i32 => if (ix >= col.i32s.len) null else col.i32s[ix],
+            .i64 => if (ix >= col.i64s.len) null else col.i64s[ix],
+            else => null,
+        };
+    }
+    return switch (col.kind) {
+        .i32 => col.i32s[row],
+        .i64 => col.i64s[row],
         else => null,
     };
 }
 
-fn applyPartial(states: []AggState, query: sql.Query, n: u64, sum_f: f64, sum_i: i64, is_float: bool) void {
-    var si: usize = 0;
-    for (query.items) |item| {
-        if (item != .agg) continue;
-        const st = &states[si];
-        si += 1;
-        switch (item.agg.kind) {
-            .count => st.count += n,
+fn takeNum(a: *NumAcc, col: NumCol, row: usize) !void {
+    if (a.is_decimal or col.is_decimal) {
+        const v = decAt(col, row) orelse return;
+        switch (a.kind) {
+            .count => a.count += 1,
             .sum, .avg => {
-                st.count += n;
-                st.inited = true;
-                if (is_float) {
-                    st.is_float = true;
-                    st.sum_f += sum_f;
-                } else {
-                    st.sum_i += sum_i;
-                    st.sum_f = @floatFromInt(st.sum_i);
-                }
+                a.sum_i = try addI128(a.sum_i, v);
+                a.count += 1;
             },
-            .min => if (n == 1) {
-                st.count += 1;
-                if (is_float) {
-                    st.is_float = true;
-                    if (!st.inited or sum_f < st.min_f) st.min_f = sum_f;
-                } else if (!st.inited or sum_i < st.min_i) st.min_i = sum_i;
-                st.inited = true;
+            .min => {
+                if (!a.seen or v < a.min_d) a.min_d = v;
+                a.seen = true;
+                a.count += 1;
             },
-            .max => if (n == 1) {
-                st.count += 1;
-                if (is_float) {
-                    st.is_float = true;
-                    if (!st.inited or sum_f > st.max_f) st.max_f = sum_f;
-                } else if (!st.inited or sum_i > st.max_i) st.max_i = sum_i;
-                st.inited = true;
+            .max => {
+                if (!a.seen or v > a.max_d) a.max_d = v;
+                a.seen = true;
+                a.count += 1;
             },
         }
+        return;
     }
+    if (a.is_float) {
+        const v = col.atF64(row) orelse return;
+        switch (a.kind) {
+            .count => a.count += 1,
+            .sum, .avg => {
+                a.sum_f += v;
+                a.count += 1;
+            },
+            .min => {
+                if (!a.seen or v < a.min_f) a.min_f = v;
+                a.seen = true;
+                a.count += 1;
+            },
+            .max => {
+                if (!a.seen or v > a.max_f) a.max_f = v;
+                a.seen = true;
+                a.count += 1;
+            },
+        }
+        return;
+    }
+    const v = col.atI64(row) orelse return;
+    switch (a.kind) {
+        .count => a.count += 1,
+        .sum, .avg => {
+            a.sum_i = try addI128(a.sum_i, @as(i128, v));
+            a.count += 1;
+        },
+        .min => {
+            if (!a.seen or v < a.min_i) a.min_i = v;
+            a.seen = true;
+            a.count += 1;
+        },
+        .max => {
+            if (!a.seen or v > a.max_i) a.max_i = v;
+            a.seen = true;
+            a.count += 1;
+        },
+    }
+}
+
+fn addI128(a: i128, b: i128) !i128 {
+    const r = @addWithOverflow(a, b);
+    if (r[1] != 0) return error.Overflow;
+    return r[0];
+}
+
+fn i128FitsI64(v: i128) bool {
+    return v >= std.math.minInt(i64) and v <= std.math.maxInt(i64);
+}
+
+fn widenIntegerSum(template: *AggState, st: AggState) void {
+    if (template.kind != .sum or template.is_float or template.is_decimal) return;
+    if (st.is_float or st.is_decimal) return;
+    if (!i128FitsI64(st.sum_w)) template.wide_sum = true;
+}
+
+fn commitGroupedNum(
+    st: *AggState,
+    kind: sql.AggKind,
+    n: u64,
+    sum_i: i128,
+    sum_f: f64,
+    ext_i: i64,
+    ext_f: f64,
+    is_float: bool,
+    is_date: bool,
+) !void {
+    if (n == 0) return;
+    if (is_date and (kind == .min or kind == .max)) st.is_date = true;
+    const had = st.inited;
+    st.count += n;
+    st.inited = true;
+    switch (kind) {
+        .count => {},
+        .sum, .avg => {
+            if (is_float) {
+                st.is_float = true;
+                st.sum_f += sum_f;
+            } else {
+                st.sum_w = try addI128(st.sum_w, sum_i);
+            }
+        },
+        .min => {
+            if (is_float) {
+                st.is_float = true;
+                if (!had or ext_f < st.min_f) st.min_f = ext_f;
+            } else if (!had or ext_i < st.min_i) st.min_i = ext_i;
+        },
+        .max => {
+            if (is_float) {
+                st.is_float = true;
+                if (!had or ext_f > st.max_f) st.max_f = ext_f;
+            } else if (!had or ext_i > st.max_i) st.max_i = ext_i;
+        },
+    }
+}
+
+fn addI64(a: i64, b: i64) !i64 {
+    const r = @addWithOverflow(a, b);
+    if (r[1] != 0) return error.Overflow;
+    return r[0];
+}
+
+fn subI64(a: i64, b: i64) !i64 {
+    const r = @subWithOverflow(a, b);
+    if (r[1] != 0) return error.Overflow;
+    return r[0];
+}
+
+fn mulI64(a: i64, b: i64) !i64 {
+    const r = @mulWithOverflow(a, b);
+    if (r[1] != 0) return error.Overflow;
+    return r[0];
+}
+
+fn countedDense(accs: []const NumAcc, cols: []const NumCol) bool {
+    if (accs.len == 0) return false;
+    for (accs) |a| {
+        if (a.kind != .count) return false;
+        if (a.col) |ci| {
+            if (ci >= cols.len) return false;
+            const c = cols[ci];
+            if (c.nulls != null or c.hist) return false;
+        }
+    }
+    return true;
+}
+
+fn inListF(fs: []const f64, v: f64) bool {
+    if (fs.len > 16) return searchF64(fs, v);
+    for (fs) |f| if (v == f) return true;
+    return false;
+}
+
+fn passesI(ready: ReadyPred, v: i64) bool {
+    return switch (ready.mode) {
+        .cmp_i => cmpI64(ready.op, v, ready.bound_i) != ready.flip,
+        .between_i => (v >= ready.lo_i and v <= ready.hi_i) != ready.flip,
+        .in_i => ready.inI(v) != ready.flip,
+        else => ready.keepI(v),
+    };
+}
+
+fn passesF(ready: ReadyPred, v: f64) bool {
+    return switch (ready.mode) {
+        .cmp_f => cmpF64(ready.op, v, ready.bound_f) != ready.flip,
+        .between_f => (v >= ready.lo_f and v <= ready.hi_f) != ready.flip,
+        .in_f => inListF(ready.floats, v) != ready.flip,
+        else => ready.keepF(v),
+    };
+}
+
+fn countKept(col: NumCol, ready: ReadyPred) !u64 {
+    var n: u64 = 0;
+    switch (col.kind) {
+        .i32 => for (col.i32s, 0..) |v, i| {
+            if ((i & 65535) == 0) try checkCancel();
+            if (passesI(ready, v)) n += 1;
+        },
+        .i64 => for (col.i64s, 0..) |v, i| {
+            if ((i & 65535) == 0) try checkCancel();
+            if (passesI(ready, v)) n += 1;
+        },
+        .f32 => for (col.f32s, 0..) |v, i| {
+            if ((i & 65535) == 0) try checkCancel();
+            if (passesF(ready, v)) n += 1;
+        },
+        .f64 => for (col.f64s, 0..) |v, i| {
+            if ((i & 65535) == 0) try checkCancel();
+            if (passesF(ready, v)) n += 1;
+        },
+    }
+    return n;
+}
+
+fn countPlainBlob(blob: []const u8, nrows: i64, pred: ScanPred, plan: ?*const LikePlan) !?u64 {
+    var matched: u64 = 0;
+    var off: usize = 0;
+    var row: i64 = 0;
+    while (row < nrows) : (row += 1) {
+        if ((@as(u64, @intCast(row)) & 65535) == 0) try checkCancel();
+        if (off + 4 > blob.len) return null;
+        const len = std.mem.readInt(u32, blob[off..][0..4], .little);
+        off += 4;
+        if (off + len > blob.len) return null;
+        const keep = textKeep(pred, plan, blob[off..][0..len]) orelse return null;
+        if (keep) matched += 1;
+        off += len;
+    }
+    return matched;
+}
+
+fn countDict(idx: []const u32, pass: []const u8) !u64 {
+    var any = false;
+    for (pass) |bit| if (bit != 0) {
+        any = true;
+        break;
+    };
+    if (!any) return 0;
+    var n: u64 = 0;
+    for (idx, 0..) |ix, i| {
+        if ((i & 65535) == 0) try checkCancel();
+        if (ix < pass.len and pass[ix] != 0) n += 1;
+    }
+    return n;
+}
+
+fn wantIndexHist(reader: parquet.Reader, picked: []const i32, query: sql.Query) bool {
+    if (countSumScan(query)) return true;
+    if (!textCountFilter(query)) return false;
+    const pred = scanPred(query.where.?) orelse return false;
+    const pi = findPicked(reader, picked, pred.name) orelse return false;
+    const meta = reader.column(picked[pi]) orelse return false;
+    return meta.physical_type == .byte_array;
+}
+
+fn feedTextDictCount(
+    states: []AggState,
+    reader: parquet.Reader,
+    rb: parquet.RowBatch,
+    picked: []const i32,
+    query: sql.Query,
+    pred: ScanPred,
+    alloc: std.mem.Allocator,
+) !bool {
+    if (!textCountFilter(query)) return false;
+    const pi = findPicked(reader, picked, pred.name) orelse return false;
+    const meta = reader.column(picked[pi]) orelse return error.ParquetOpenFailed;
+    if (meta.physical_type != .byte_array) return false;
+    const logical = parquet.columnLogical(reader, picked[pi]);
+    const lid: parquet.LogicalId = @enumFromInt(logical.id);
+    if (lid == .decimal or lid == .uuid) return false;
+    const plain = rb.plainBlob(@intCast(pi));
+    const d = rb.columnDictionary(@intCast(pi));
+    if (d == null and plain.nrows == 0) return false;
+    var like_plan: LikePlan = undefined;
+    const plan: ?*const LikePlan = if (pred.form == .like) blk: {
+        like_plan = compileLike(pred.pattern, pred.escape);
+        break :blk &like_plan;
+    } else null;
+    var matched: u64 = 0;
+    var covered: u64 = 0;
+    if (d) |dict| {
+        if (dict.histogram and dict.offsets != null and dict.dict_count > 0) {
+            const rows: usize = @intCast(dict.nrows);
+            if (bitmapHasNull(dict.nulls, rows)) return false;
+            const nd: usize = @intCast(dict.dict_count);
+            if (dict.indices.len != nd) return false;
+            const pass = try alloc.alloc(u8, nd);
+            var i: usize = 0;
+            while (i < nd) : (i += 1) {
+                const s = dictBytes(dict, i) orelse return false;
+                const keep = textKeep(pred, plan, s) orelse return false;
+                pass[i] = if (keep) 1 else 0;
+            }
+            var total: u64 = 0;
+            for (dict.indices, pass) |k, bit| {
+                total += k;
+                if (bit != 0) matched += k;
+            }
+            covered += total;
+        } else if (plain.nrows == 0 and dict.offsets != null and dict.dict_count > 0) {
+            if (bitmapHasNull(dict.nulls, dict.indices.len)) return false;
+            const nd: usize = @intCast(dict.dict_count);
+            const pass = try alloc.alloc(u8, nd);
+            var i: usize = 0;
+            while (i < nd) : (i += 1) {
+                const s = dictBytes(dict, i) orelse return false;
+                const keep = textKeep(pred, plan, s) orelse return false;
+                pass[i] = if (keep) 1 else 0;
+            }
+            matched += try countDict(dict.indices, pass);
+            covered += @intCast(dict.indices.len);
+        } else if (plain.nrows == 0) return false;
+    }
+    if (plain.nrows > 0 and plain.bytes.len == 0) {
+        const live = live_plain orelse return false;
+        if (live.rows != @as(u64, @intCast(plain.nrows))) return false;
+        matched += live.matches;
+        covered += live.rows;
+        live.matches = 0;
+        live.rows = 0;
+    } else if (plain.nrows > 0) {
+        const extra = (try countPlainBlob(plain.bytes, plain.nrows, pred, plan)) orelse return false;
+        matched += extra;
+        covered += @intCast(plain.nrows);
+    }
+    if (covered != @as(u64, @intCast(rb.numRows()))) return false;
+    var ai: usize = 0;
+    for (query.items) |item| {
+        if (item != .agg) continue;
+        states[ai].count += matched;
+        if (matched > 0) states[ai].inited = true;
+        ai += 1;
+    }
+    return true;
 }
 
 fn feedGlobalFast(
@@ -2589,227 +3849,185 @@ fn feedGlobalFast(
     query: sql.Query,
 ) !bool {
     if (aggIsDistinct(query)) return false;
-    const pred: ?SimplePred = if (query.where) |w| simplePred(w) orelse return false else null;
+    const pred: ?ScanPred = if (query.where) |w| scanPred(w) orelse return false else null;
     var arena = std.heap.ArenaAllocator.init(reader.allocator);
     defer arena.deinit();
     const aa = arena.allocator();
+    if (pred) |p| {
+        if (try feedTextDictCount(states, reader, rb, picked, query, p, aa)) return true;
+    }
 
-    var value_i: ?usize = null;
-    var pred_i: ?usize = null;
-    var si: usize = 0;
+    const Use = struct { kind: sql.AggKind, picked: ?usize };
+    var uses: std.ArrayList(Use) = .empty;
     for (query.items) |item| {
         if (item != .agg) continue;
         const agg = item.agg;
-        if (agg.kind != .count and agg.kind != .sum and agg.kind != .avg and agg.kind != .min and agg.kind != .max)
-            return false;
         if (agg.arg) |arg| {
             const pi = findPicked(reader, picked, arg) orelse return false;
-            if (value_i) |v| {
-                if (v != pi) return false;
-            } else value_i = pi;
-        } else if (agg.kind != .count) return false;
-        si += 1;
+            try uses.append(aa, .{ .kind = agg.kind, .picked = pi });
+        } else if (agg.kind == .count) {
+            try uses.append(aa, .{ .kind = .count, .picked = null });
+        } else return false;
     }
-    if (pred) |p| pred_i = findPicked(reader, picked, p.name) orelse return false;
-    if (value_i == null and pred_i == null) return false;
+    if (uses.items.len == 0) return false;
+    const pred_pi: ?usize = if (pred) |p| findPicked(reader, picked, p.name) orelse return false else null;
+    if (pred_pi == null) {
+        var any_col = false;
+        for (uses.items) |u| if (u.picked != null) { any_col = true; break; };
+        if (!any_col) return false;
+    }
 
-    const nrows_src = value_i orelse pred_i.?;
-    const col = try loadNumCol(aa, reader, rb, nrows_src, picked[nrows_src]) orelse return false;
-    if (col.n == 0) return true;
-    var pred_col = col;
-    var val_col = col;
-    if (pred_i) |pi| {
-        if (value_i != null and pi != value_i.?) {
-            pred_col = try loadNumCol(aa, reader, rb, pi, picked[pi]) orelse return false;
-            if (pred_col.n != col.n) return false;
-        }
-    }
-    if (value_i) |pi| {
-        if (pi != nrows_src) {
-            val_col = try loadNumCol(aa, reader, rb, pi, picked[pi]) orelse return false;
-            if (val_col.n != col.n) return false;
-        }
-    }
-    const nullable = bitmapHasNull(col.nulls, col.n) or bitmapHasNull(pred_col.nulls, pred_col.n) or bitmapHasNull(val_col.nulls, val_col.n);
-
-    const fast_sum = !nullable and pred == null and value_i != null and val_col.kind == .f64 and val_col.dict and blk: {
-        var ok = true;
-        for (query.items) |item| {
-            if (item != .agg) continue;
-            if (item.agg.kind == .min or item.agg.kind == .max) ok = false;
-        }
-        break :blk ok;
+    const Ref = struct { picked: usize, at: usize };
+    var refs: std.ArrayList(Ref) = .empty;
+    var cols: std.ArrayList(NumCol) = .empty;
+    var n: usize = 0;
+    for (uses.items) |u| if (u.picked) |pi| {
+        var seen = false;
+        for (refs.items) |r| if (r.picked == pi) { seen = true; break; };
+        if (seen) continue;
+        const loaded = try loadNumCol(aa, reader, rb, pi, picked[pi]) orelse return false;
+        if (refs.items.len == 0) n = loaded.n else if (loaded.n != n) return false;
+        try refs.append(aa, .{ .picked = pi, .at = cols.items.len });
+        try cols.append(aa, loaded);
     };
-    if (fast_sum) {
-        var s: f64 = 0;
-        for (val_col.idx) |ix| {
-            if (ix >= val_col.f64s.len) return error.ParquetOpenFailed;
-            s += val_col.f64s[ix];
+    if (pred_pi) |pi| {
+        var seen = false;
+        for (refs.items) |r| if (r.picked == pi) { seen = true; break; };
+        if (!seen) {
+            const loaded = try loadNumCol(aa, reader, rb, pi, picked[pi]) orelse return false;
+            if (refs.items.len == 0) n = loaded.n else if (loaded.n != n) return false;
+            try refs.append(aa, .{ .picked = pi, .at = cols.items.len });
+            try cols.append(aa, loaded);
         }
-        applyPartial(states, query, @intCast(val_col.n), s, 0, true);
-        return true;
     }
+    if (cols.items.len == 0 or n == 0) return true;
 
-    if (!nullable and pred != null and value_i != null and val_col.dict and val_col.kind == .f64 and pred_col.dict and pred_col.kind == .i32) {
-        const p = pred.?;
-        const lit: i64 = switch (p.lit) {
-            .int => |iv| iv,
-            .float => |fv| @as(i64, @intFromFloat(fv)),
-            else => return false,
+    const accs = try aa.alloc(NumAcc, uses.items.len);
+    for (uses.items, accs) |u, *a| {
+        const at: ?usize = if (u.picked) |pi| blk: {
+            for (refs.items) |r| if (r.picked == pi) break :blk r.at;
+            return false;
+        } else null;
+        const is_float = if (at) |i| cols.items[i].kind == .f32 or cols.items[i].kind == .f64 else false;
+        const is_date = if (at) |i| cols.items[i].is_date and (u.kind == .min or u.kind == .max) else false;
+        const is_decimal = if (at) |i| cols.items[i].is_decimal else false;
+        const dec_scale = if (at) |i| cols.items[i].dec_scale else 0;
+        const dec_prec = if (at) |i| cols.items[i].dec_prec else 0;
+        a.* = .{
+            .kind = u.kind,
+            .col = at,
+            .is_float = is_float,
+            .is_date = is_date,
+            .is_decimal = is_decimal,
+            .dec_scale = dec_scale,
+            .dec_prec = dec_prec,
         };
-        if (pred_col.idx.len != val_col.idx.len) return false;
-        var s: f64 = 0;
-        var matched: u64 = 0;
-        for (pred_col.idx, val_col.idx) |ki, vi| {
-            if (ki >= pred_col.i32s.len or vi >= val_col.f64s.len) return error.ParquetOpenFailed;
-            if (!cmpI64(p.op, pred_col.i32s[ki], lit)) continue;
-            s += val_col.f64s[vi];
-            matched += 1;
-        }
-        applyPartial(states, query, matched, s, 0, true);
-        return true;
     }
 
-    if (!nullable and pred == null and value_i != null and aggNoExtreme(query) and (val_col.kind == .i32 or val_col.kind == .i64)) {
-        var s: i64 = 0;
-        if (val_col.dict and val_col.kind == .i64) {
-            const dict: [*]const i64 = val_col.i64s.ptr;
-            for (val_col.idx) |ix| {
-                if (builtin.mode == .Debug and ix >= val_col.i64s.len) return error.ParquetOpenFailed;
-                s += dict[ix];
-            }
-        } else if (val_col.dict and val_col.kind == .i32) {
-            const dict: [*]const i32 = val_col.i32s.ptr;
-            for (val_col.idx) |ix| {
-                if (builtin.mode == .Debug and ix >= val_col.i32s.len) return error.ParquetOpenFailed;
-                s += dict[ix];
-            }
-        } else if (val_col.kind == .i64) {
-            for (val_col.i64s[0..val_col.n]) |v| s += v;
-        } else {
-            for (val_col.i32s[0..val_col.n]) |v| s += v;
-        }
-        applyPartial(states, query, @intCast(val_col.n), 0, s, false);
-        return true;
+    var pred_at: ?usize = null;
+    if (pred_pi) |pi| {
+        for (refs.items) |r| if (r.picked == pi) {
+            pred_at = r.at;
+            break;
+        };
     }
-
-    if (!nullable and pred != null and value_i != null and val_col.dict and pred_col.dict and aggNoExtreme(query) and (val_col.kind == .i32 or val_col.kind == .i64) and (pred_col.kind == .i32 or pred_col.kind == .i64)) {
+    var pass: []const u8 = &.{};
+    var ready = ReadyPred{};
+    var pred_float = false;
+    if (pred_at) |ati| {
         const p = pred.?;
-        const lit = intLit(p.lit) orelse return false;
-        if (pred_col.idx.len != val_col.idx.len) return false;
-        var s: i64 = 0;
-        var matched: u64 = 0;
-        for (pred_col.idx, val_col.idx) |ki, vi| {
-            const kv = dictIntAt(pred_col, ki) orelse return error.ParquetOpenFailed;
-            if (!cmpI64(p.op, kv, lit)) continue;
-            const vv = dictIntAt(val_col, vi) orelse return error.ParquetOpenFailed;
-            s += vv;
-            matched += 1;
+        const pc = cols.items[ati];
+        if (pc.is_decimal) return false;
+        pred_float = pc.kind == .f32 or pc.kind == .f64;
+        const wide = pc.kind == .i64;
+        ready = try prepareScan(p, pred_float, wide, pc.is_date, aa) orelse return false;
+        if (ready.mode == .none and !ready.flip) {
+            for (states[0..accs.len], accs) |*st, a| try commitNumAcc(st, a);
+            return true;
         }
-        applyPartial(states, query, matched, 0, s, false);
+        if (countedDense(accs, cols.items) and pc.nulls == null and !pc.hist) {
+            const matched: u64 = if (pc.dict) blk: {
+                pass = try dictMask(pc, ready, pred_float, aa);
+                break :blk try countDict(pc.idx, pass);
+            } else try countKept(pc, ready);
+            for (accs) |*a| a.count += matched;
+            for (states[0..accs.len], accs) |*st, a| try commitNumAcc(st, a);
+            return true;
+        }
+        if (pc.dict) pass = try dictMask(pc, ready, pred_float, aa);
+        if (!pc.dict and pc.nulls == null) {
+            switch (pc.kind) {
+                .i32 => {
+                    const xs = pc.i32s;
+                    var row: usize = 0;
+                    while (row < n) : (row += 1) {
+                        try pollCancel();
+                        if (!ready.keepI(@as(i64, xs[row]))) continue;
+                        try bumpAccs(accs, cols.items, row);
+                    }
+                },
+                .i64 => {
+                    const xs = pc.i64s;
+                    var row: usize = 0;
+                    while (row < n) : (row += 1) {
+                        try pollCancel();
+                        if (!ready.keepI(xs[row])) continue;
+                        try bumpAccs(accs, cols.items, row);
+                    }
+                },
+                .f32 => {
+                    const xs = pc.f32s;
+                    var row: usize = 0;
+                    while (row < n) : (row += 1) {
+                        try pollCancel();
+                        if (!ready.keepF(@as(f64, @floatCast(xs[row])))) continue;
+                        try bumpAccs(accs, cols.items, row);
+                    }
+                },
+                .f64 => {
+                    const xs = pc.f64s;
+                    var row: usize = 0;
+                    while (row < n) : (row += 1) {
+                        try pollCancel();
+                        if (!ready.keepF(xs[row])) continue;
+                        try bumpAccs(accs, cols.items, row);
+                    }
+                },
+            }
+            for (states[0..accs.len], accs) |*st, a| try commitNumAcc(st, a);
+            return true;
+        }
+    }
+
+    if (pred_at == null and plainCols(accs, cols.items)) {
+        for (accs) |*a| {
+            if (a.col) |ci| try accumPlain(a, cols.items[ci]) else a.count += n;
+        }
+        for (states[0..accs.len], accs) |*st, a| try commitNumAcc(st, a);
         return true;
     }
 
-    if (!nullable and pred != null and value_i != null and !val_col.dict and val_col.kind == .i64 and pred_col.dict and (pred_col.kind == .i32 or pred_col.kind == .i64) and aggNoExtreme(query)) {
-        const p = pred.?;
-        const lit = intLit(p.lit) orelse return false;
-        if (pred_col.idx.len != val_col.n) return false;
-        const vals = val_col.i64s;
-        const p64: ?[*]const i64 = if (pred_col.kind == .i64) pred_col.i64s.ptr else null;
-        const p32: ?[*]const i32 = if (pred_col.kind == .i32) pred_col.i32s.ptr else null;
-        var s: i64 = 0;
-        var matched: u64 = 0;
-        for (pred_col.idx, 0..) |ki, row| {
-            const kv: i64 = if (p64) |d| blk: {
-                if (builtin.mode == .Debug and ki >= pred_col.i64s.len) return error.ParquetOpenFailed;
-                break :blk d[ki];
-            } else blk: {
-                if (builtin.mode == .Debug and ki >= pred_col.i32s.len) return error.ParquetOpenFailed;
-                break :blk p32.?[ki];
-            };
-            if (!cmpI64(p.op, kv, lit)) continue;
-            s += vals[row];
-            matched += 1;
-        }
-        applyPartial(states, query, matched, 0, s, false);
-        return true;
-    }
-
-    if (nullable) return false;
-    const n = col.n;
-    var matched: u64 = 0;
-    var sum_f: f64 = 0;
-    var sum_i: i64 = 0;
-    var min_f: f64 = 0;
-    var max_f: f64 = 0;
-    var min_i: i64 = 0;
-    var max_i: i64 = 0;
-    var extreme = false;
-    const as_float = val_col.kind == .f32 or val_col.kind == .f64;
     var row: usize = 0;
     while (row < n) : (row += 1) {
-        if (pred) |p| {
-            if (pred_col.kind == .f32 or pred_col.kind == .f64) {
-                const v = pred_col.atF64(row) orelse continue;
-                const lit: f64 = switch (p.lit) {
-                    .int => |iv| @floatFromInt(iv),
-                    .float => |fv| fv,
-                    else => return false,
-                };
-                if (!cmpF64(p.op, v, lit)) continue;
+        try pollCancel();
+        if (pred_at) |ati| {
+            const pc = cols.items[ati];
+            if (arrowIsNull(pc.nulls, row)) continue;
+            if (pc.dict) {
+                const ix = pc.idx[row];
+                if (ix >= pass.len) return error.ParquetOpenFailed;
+                if (pass[ix] == 0) continue;
+            } else if (pred_float) {
+                const v = pc.atF64(row) orelse continue;
+                if (!ready.keepF(v)) continue;
             } else {
-                const v = pred_col.atI64(row) orelse continue;
-                if (!predKeepI64(p, v)) continue;
+                const v = pc.atI64(row) orelse continue;
+                if (!ready.keepI(v)) continue;
             }
         }
-        matched += 1;
-        if (value_i != null) {
-            if (as_float) {
-                const v = val_col.atF64(row) orelse return false;
-                sum_f += v;
-                if (!extreme or v < min_f) min_f = v;
-                if (!extreme or v > max_f) max_f = v;
-                extreme = true;
-            } else {
-                const v = val_col.atI64(row) orelse return false;
-                sum_i += v;
-                if (!extreme or v < min_i) min_i = v;
-                if (!extreme or v > max_i) max_i = v;
-                extreme = true;
-            }
-        }
+        try bumpAccs(accs, cols.items, row);
     }
-    if (value_i == null) {
-        var csi: usize = 0;
-        for (query.items) |item| {
-            if (item != .agg) continue;
-            states[csi].count += matched;
-            csi += 1;
-        }
-        return true;
-    }
-    applyPartial(states, query, matched, sum_f, sum_i, as_float);
-    if (extreme) {
-        var msi: usize = 0;
-        for (query.items) |item| {
-            if (item != .agg) continue;
-            const st = &states[msi];
-            msi += 1;
-            if (item.agg.kind == .min) {
-                if (as_float) {
-                    st.is_float = true;
-                    if (!st.inited or min_f < st.min_f) st.min_f = min_f;
-                } else if (!st.inited or min_i < st.min_i) st.min_i = min_i;
-                st.inited = true;
-            } else if (item.agg.kind == .max) {
-                if (as_float) {
-                    st.is_float = true;
-                    if (!st.inited or max_f > st.max_f) st.max_f = max_f;
-                } else if (!st.inited or max_i > st.max_i) st.max_i = max_i;
-                st.inited = true;
-            }
-        }
-    }
+    for (states[0..accs.len], accs) |*st, a| try commitNumAcc(st, a);
     return true;
 }
 
@@ -2819,6 +4037,7 @@ const GroupAcc = struct {
     strs: std.StringArrayHashMapUnmanaged([]AggState) = .empty,
     kind: enum { none, ints, strs } = .none,
     key_dt: DataType = .int64,
+    key_date: bool = false,
     sum_float: bool = false,
 
     fn deinit(self: *GroupAcc) void {
@@ -2839,21 +4058,91 @@ const GroupAcc = struct {
         if (!gop.found_existing) gop.value_ptr.* = try makeStates(self.alloc, query);
         return gop.value_ptr.*;
     }
+
+    fn touchUtf8(self: *GroupAcc, text: []const u8, query: sql.Query) ![]AggState {
+        if (self.kind == .ints) return error.TypeMismatch;
+        self.kind = .strs;
+        self.key_dt = .utf8;
+        var buf: [512]u8 = undefined;
+        var heap: ?[]u8 = null;
+        const key: []const u8 = if (text.len + 1 > buf.len) blk: {
+            const big = try self.alloc.alloc(u8, text.len + 1);
+            big[0] = 1;
+            @memcpy(big[1..], text);
+            heap = big;
+            break :blk big;
+        } else blk: {
+            buf[0] = 1;
+            if (text.len > 0) @memcpy(buf[1..][0..text.len], text);
+            break :blk buf[0 .. text.len + 1];
+        };
+        if (self.strs.getPtr(key)) |sts| {
+            if (heap) |h| self.alloc.free(h);
+            return sts.*;
+        }
+        const owned = heap orelse try self.alloc.dupe(u8, key);
+        const sts = try makeStates(self.alloc, query);
+        try self.strs.put(self.alloc, owned, sts);
+        return sts;
+    }
+
+    fn touchBlob(self: *GroupAcc, blob: []const u8, query: sql.Query) ![]AggState {
+        if (self.kind == .ints) return error.TypeMismatch;
+        self.kind = .strs;
+        self.key_dt = .utf8;
+        if (self.strs.getPtr(blob)) |sts| return sts.*;
+        const owned = try self.alloc.dupe(u8, blob);
+        const sts = try makeStates(self.alloc, query);
+        try self.strs.put(self.alloc, owned, sts);
+        return sts;
+    }
+
+    fn touchFields(self: *GroupAcc, texts: []const []const u8, query: sql.Query) ![]AggState {
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(self.alloc);
+        for (texts) |s| {
+            try buf.append(self.alloc, 1);
+            try buf.append(self.alloc, @intFromEnum(DataType.utf8));
+            var lenb: [4]u8 = undefined;
+            std.mem.writeInt(u32, &lenb, @intCast(s.len), .little);
+            try buf.appendSlice(self.alloc, &lenb);
+            try buf.appendSlice(self.alloc, s);
+        }
+        if (self.strs.getPtr(buf.items)) |sts| {
+            buf.deinit(self.alloc);
+            buf = .empty;
+            return sts.*;
+        }
+        const owned = try buf.toOwnedSlice(self.alloc);
+        self.kind = .strs;
+        self.key_dt = .utf8;
+        const sts = try makeStates(self.alloc, query);
+        try self.strs.put(self.alloc, owned, sts);
+        return sts;
+    }
 };
 
-fn mergeAggInto(dst: *AggState, src: AggState) void {
+fn mergeAggInto(dst: *AggState, src: AggState) !void {
     switch (dst.kind) {
         .count => dst.count += src.count,
         .sum, .avg => {
             dst.count += src.count;
             if (src.is_float or dst.is_float) {
-                const base: f64 = if (dst.is_float) dst.sum_f else @floatFromInt(dst.sum_i);
-                const add: f64 = if (src.is_float) src.sum_f else @floatFromInt(src.sum_i);
+                const base: f64 = if (dst.is_float) dst.sum_f else @floatFromInt(dst.sum_w);
+                const add: f64 = if (src.is_float) src.sum_f else @floatFromInt(src.sum_w);
                 dst.sum_f = base + add;
                 dst.is_float = true;
+            } else if (src.is_decimal or dst.is_decimal) {
+                dst.sum_d = try addI128(dst.sum_d, src.sum_d);
+                dst.sum_f += src.sum_f;
+                dst.is_decimal = true;
+                if (dst.decimal_precision == 0) {
+                    dst.decimal_precision = src.decimal_precision;
+                    dst.decimal_scale = src.decimal_scale;
+                }
             } else {
-                dst.sum_i += src.sum_i;
-                dst.sum_f = @floatFromInt(dst.sum_i);
+                dst.sum_w = try addI128(dst.sum_w, src.sum_w);
+                dst.sum_f = @floatFromInt(dst.sum_w);
             }
             dst.inited = dst.inited or src.inited;
         },
@@ -2865,7 +4154,20 @@ fn mergeAggInto(dst: *AggState, src: AggState) void {
                 dst.kind = .min;
                 return;
             }
-            if (src.is_float or dst.is_float) {
+            if (src.is_str or dst.is_str) {
+                if (std.mem.order(u8, src.min_s, dst.min_s) == .lt) dst.min_s = src.min_s;
+                dst.is_str = true;
+            } else if (src.is_uuid or dst.is_uuid) {
+                if (std.mem.order(u8, &src.min_u, &dst.min_u) == .lt) dst.min_u = src.min_u;
+                dst.is_uuid = true;
+            } else if (src.is_decimal or dst.is_decimal) {
+                if (src.min_d < dst.min_d) dst.min_d = src.min_d;
+                dst.is_decimal = true;
+                if (dst.decimal_precision == 0) {
+                    dst.decimal_precision = src.decimal_precision;
+                    dst.decimal_scale = src.decimal_scale;
+                }
+            } else if (src.is_float or dst.is_float) {
                 const a: f64 = if (dst.is_float) dst.min_f else @floatFromInt(dst.min_i);
                 const b: f64 = if (src.is_float) src.min_f else @floatFromInt(src.min_i);
                 dst.min_f = @min(a, b);
@@ -2881,7 +4183,20 @@ fn mergeAggInto(dst: *AggState, src: AggState) void {
                 dst.kind = .max;
                 return;
             }
-            if (src.is_float or dst.is_float) {
+            if (src.is_str or dst.is_str) {
+                if (std.mem.order(u8, src.max_s, dst.max_s) == .gt) dst.max_s = src.max_s;
+                dst.is_str = true;
+            } else if (src.is_uuid or dst.is_uuid) {
+                if (std.mem.order(u8, &src.max_u, &dst.max_u) == .gt) dst.max_u = src.max_u;
+                dst.is_uuid = true;
+            } else if (src.is_decimal or dst.is_decimal) {
+                if (src.max_d > dst.max_d) dst.max_d = src.max_d;
+                dst.is_decimal = true;
+                if (dst.decimal_precision == 0) {
+                    dst.decimal_precision = src.decimal_precision;
+                    dst.decimal_scale = src.decimal_scale;
+                }
+            } else if (src.is_float or dst.is_float) {
                 const a: f64 = if (dst.is_float) dst.max_f else @floatFromInt(dst.max_i);
                 const b: f64 = if (src.is_float) src.max_f else @floatFromInt(src.max_i);
                 dst.max_f = @max(a, b);
@@ -2901,6 +4216,12 @@ fn columnsHaveOffsetIndex(reader: parquet.Reader, picked: []const i32) bool {
     return true;
 }
 
+fn groupFileCol(reader: parquet.Reader, file_col: i32) bool {
+    if (numericFileCol(reader, file_col)) return true;
+    const meta = reader.column(file_col) orelse return false;
+    return meta.physical_type == .byte_array;
+}
+
 fn numericFileCol(reader: parquet.Reader, file_col: i32) bool {
     const meta = reader.column(file_col) orelse return false;
     switch (meta.physical_type) {
@@ -2911,6 +4232,25 @@ fn numericFileCol(reader: parquet.Reader, file_col: i32) bool {
     const lid: parquet.LogicalId = @enumFromInt(logical.id);
     return lid != .decimal and lid != .timestamp and lid != .uuid;
 }
+
+fn decimalFixedCol(reader: parquet.Reader, file_col: i32) bool {
+    const meta = reader.column(file_col) orelse return false;
+    switch (meta.physical_type) {
+        .int32, .int64 => {},
+        else => return false,
+    }
+    const logical = parquet.columnLogical(reader, file_col);
+    return @as(parquet.LogicalId, @enumFromInt(logical.id)) == .decimal;
+}
+
+fn aggNumericCol(reader: parquet.Reader, file_col: i32) bool {
+    return numericFileCol(reader, file_col) or decimalFixedCol(reader, file_col);
+}
+
+const RgQueue = struct {
+    next: usize = 0,
+    nrg: i32,
+};
 
 const GSlice = struct {
     path: []const u8,
@@ -2923,11 +4263,343 @@ const GSlice = struct {
     row_len: i64 = 0,
     stats: ?*ScanStats,
     cancel: ?*CancelState,
+    queue: ?*RgQueue = null,
     states: []AggState = &.{},
     any: bool = false,
     slow: bool = false,
     err: ?anyerror = null,
 };
+
+fn columnSplitQuery(query: sql.Query) bool {
+    if (query.where != null or query.group_by.len != 0 or query.grouping_sets.len != 0) return false;
+    if (aggIsDistinct(query)) return false;
+    var cols: usize = 0;
+    for (query.items) |item| {
+        if (item != .agg) return false;
+        switch (item.agg.kind) {
+            .count, .sum, .avg, .min, .max => {},
+        }
+        if (item.agg.arg != null) cols += 1;
+    }
+    return cols > 0;
+}
+
+const AggCol = struct {
+    file_col: i32,
+    name: []const u8,
+    items: []sql.SelectItem,
+    ix: []usize,
+    sum_dict: bool,
+};
+
+fn freeAggColumns(allocator: std.mem.Allocator, cols: []AggCol) void {
+    for (cols) |c| {
+        allocator.free(c.items);
+        allocator.free(c.ix);
+    }
+    allocator.free(cols);
+}
+
+fn findFileCol(reader: parquet.Reader, name: []const u8) ?i32 {
+    var i: i32 = 0;
+    const n = reader.numColumns();
+    while (i < n) : (i += 1) {
+        const meta = reader.column(i) orelse continue;
+        if (colSame(meta.name, name)) return i;
+    }
+    return null;
+}
+
+fn buildAggColumns(allocator: std.mem.Allocator, reader: parquet.Reader, query: sql.Query) ![]AggCol {
+    const Ref = struct { item: sql.SelectItem, ix: usize, name: ?[]const u8 };
+    var refs: std.ArrayList(Ref) = .empty;
+    defer refs.deinit(allocator);
+    var ai: usize = 0;
+    for (query.items) |item| {
+        if (item != .agg) continue;
+        try refs.append(allocator, .{ .item = item, .ix = ai, .name = item.agg.arg });
+        ai += 1;
+    }
+    var groups: std.ArrayList(AggCol) = .empty;
+    errdefer {
+        for (groups.items) |g| {
+            allocator.free(g.items);
+            allocator.free(g.ix);
+        }
+        groups.deinit(allocator);
+    }
+    var stars: std.ArrayList(Ref) = .empty;
+    defer stars.deinit(allocator);
+    for (refs.items) |r| {
+        const name = r.name orelse {
+            try stars.append(allocator, r);
+            continue;
+        };
+        var slot: ?*AggCol = null;
+        for (groups.items) |*g| {
+            if (colSame(g.name, name)) {
+                slot = g;
+                break;
+            }
+        }
+        if (slot == null) {
+            const fc = findFileCol(reader, name) orelse return error.ParquetOpenFailed;
+            try groups.append(allocator, .{
+                .file_col = fc,
+                .name = name,
+                .items = try allocator.alloc(sql.SelectItem, 0),
+                .ix = try allocator.alloc(usize, 0),
+                .sum_dict = true,
+            });
+            slot = &groups.items[groups.items.len - 1];
+        }
+        const g = slot.?;
+        if (r.item.agg.kind == .min or r.item.agg.kind == .max) g.sum_dict = false;
+        const items = try allocator.alloc(sql.SelectItem, g.items.len + 1);
+        @memcpy(items[0..g.items.len], g.items);
+        items[g.items.len] = r.item;
+        allocator.free(g.items);
+        g.items = items;
+        const ix = try allocator.alloc(usize, g.ix.len + 1);
+        @memcpy(ix[0..g.ix.len], g.ix);
+        ix[g.ix.len] = r.ix;
+        allocator.free(g.ix);
+        g.ix = ix;
+    }
+    if (groups.items.len > 0) {
+        for (stars.items) |r| {
+            const g = &groups.items[0];
+            const items = try allocator.alloc(sql.SelectItem, g.items.len + 1);
+            @memcpy(items[0..g.items.len], g.items);
+            items[g.items.len] = r.item;
+            allocator.free(g.items);
+            g.items = items;
+            const ix = try allocator.alloc(usize, g.ix.len + 1);
+            @memcpy(ix[0..g.ix.len], g.ix);
+            ix[g.ix.len] = r.ix;
+            allocator.free(g.ix);
+            g.ix = ix;
+        }
+    }
+    return groups.toOwnedSlice(allocator);
+}
+
+const GMorsel = struct {
+    lo: i32 = 0,
+    hi: i32 = 0,
+    row_off: i64 = 0,
+    row_len: i64 = 0,
+    file_col: i32,
+    items: []const sql.SelectItem,
+    ix: []const usize,
+    sum_dict: bool,
+};
+
+const GShare = struct {
+    path: []const u8,
+    query: sql.Query,
+    vec_size: i32,
+    stats: ?*ScanStats,
+    cancel: ?*CancelState,
+    morsels: []const GMorsel,
+    next: usize = 0,
+};
+
+const GPull = struct {
+    share: *GShare,
+    states: []AggState = &.{},
+    any: bool = false,
+    slow: bool = false,
+    err: ?anyerror = null,
+};
+
+fn pullGlobal(job: *GPull) error{Canceled}!void {
+    bindCancel(job.share.cancel);
+    defer bindCancel(null);
+    pullGlobalInner(job) catch |err| switch (err) {
+        error.QueryCanceled => return error.Canceled,
+        else => job.err = err,
+    };
+}
+
+fn pullGlobalInner(job: *GPull) !void {
+    const heap = std.heap.smp_allocator;
+    job.states = try makeStates(heap, job.share.query);
+    var reader = try parquet.openLocalPath(heap, job.share.path);
+    defer reader.close();
+    while (true) {
+        const i = @atomicRmw(usize, &job.share.next, .Add, 1, .acq_rel);
+        if (i >= job.share.morsels.len) break;
+        try checkCancel();
+        try scanGlobalMorsel(reader, job, job.share.morsels[i]);
+        if (job.slow) return;
+    }
+}
+
+fn scanGlobalMorsel(reader: parquet.Reader, job: *GPull, m: GMorsel) !void {
+    const heap = std.heap.smp_allocator;
+    var picked = [_]i32{m.file_col};
+    var q = job.share.query;
+    q.items = m.items;
+    q.where = null;
+    const small = try makeStates(heap, q);
+    defer heap.free(small);
+    var slice = RgSlice{
+        .lo = m.lo,
+        .hi = m.hi,
+        .where = null,
+        .stats = job.share.stats,
+        .seen = &.{},
+    };
+    var hook = parquet.RgHook{ .keep = keepRowGroupSlice, .user = &slice };
+    const ranged = m.row_len > 0;
+    var br = try reader.openBatchFilteredThread(&picked, job.share.vec_size, if (ranged) null else &hook, true, true, m.sum_dict);
+    defer br.close();
+    if (ranged) try br.setRowRange(m.row_off, m.row_len);
+    while (try br.next()) |rb_val| {
+        try checkCancel();
+        var rb = rb_val;
+        defer rb.deinit();
+        if (rb.numRows() <= 0) continue;
+        if (!try feedGlobalFast(small, reader, rb, &picked, q)) {
+            job.slow = true;
+            return;
+        }
+        job.any = true;
+    }
+    for (m.ix, small) |dst, src| try mergeAggInto(&job.states[dst], src);
+}
+
+fn parallelGlobalColumns(
+    allocator: std.mem.Allocator,
+    t: vfs.Transport,
+    path: []const u8,
+    query: sql.Query,
+    states: []AggState,
+    any: *bool,
+    sample: *?Batch,
+    stats: ?*ScanStats,
+    wanted: ?[]const []const u8,
+    vec_size: i32,
+    groups: []const AggCol,
+    nrg: i32,
+    nrows: i64,
+    by_row: bool,
+    width: usize,
+) !bool {
+    var morsels: std.ArrayList(GMorsel) = .empty;
+    defer morsels.deinit(allocator);
+    if (by_row) {
+        const base: i64 = @divFloor(nrows, @as(i64, @intCast(width)));
+        var extra: i64 = @mod(nrows, @as(i64, @intCast(width)));
+        var off: i64 = 0;
+        var s: usize = 0;
+        while (s < width) : (s += 1) {
+            const span = base + if (extra > 0) blk: {
+                extra -= 1;
+                break :blk @as(i64, 1);
+            } else 0;
+            for (groups) |g| {
+                try morsels.append(allocator, .{
+                    .row_off = off,
+                    .row_len = span,
+                    .file_col = g.file_col,
+                    .items = g.items,
+                    .ix = g.ix,
+                    .sum_dict = g.sum_dict,
+                });
+            }
+            off += span;
+        }
+    } else {
+        var rg: i32 = 0;
+        while (rg < nrg) : (rg += 1) {
+            for (groups) |g| {
+                try morsels.append(allocator, .{
+                    .lo = rg,
+                    .hi = rg + 1,
+                    .file_col = g.file_col,
+                    .items = g.items,
+                    .ix = g.ix,
+                    .sum_dict = g.sum_dict,
+                });
+            }
+        }
+    }
+    if (morsels.items.len < 2) return false;
+    const n = @min(width, morsels.items.len);
+    var share = GShare{
+        .path = path,
+        .query = query,
+        .vec_size = vec_size,
+        .stats = stats,
+        .cancel = bound_cancel,
+        .morsels = morsels.items,
+    };
+    const jobs = try allocator.alloc(GPull, n);
+    defer allocator.free(jobs);
+    const heap = std.heap.smp_allocator;
+    defer for (jobs) |job| if (job.states.len > 0) heap.free(job.states);
+    for (jobs) |*job| job.* = .{ .share = &share };
+
+    var group: std.Io.Group = .init;
+    var joined = false;
+    defer if (!joined) group.cancel(t.io);
+    for (jobs) |*job| {
+        group.concurrent(t.io, pullGlobal, .{job}) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => try pullGlobalInner(job),
+        };
+    }
+    group.await(t.io) catch |err| {
+        joined = true;
+        if (err == error.Canceled) return error.QueryCanceled;
+        return err;
+    };
+    joined = true;
+    for (jobs) |job| {
+        if (job.err) |e| return e;
+        if (job.slow) return false;
+    }
+    for (jobs) |job| {
+        for (states, job.states) |*dst, src| try mergeAggInto(dst, src);
+        any.* = any.* or job.any;
+    }
+    if (any.* and sample.* == null) {
+        var reader = try parquet.openLocation(allocator, t, path);
+        defer reader.close();
+        const picked = try pickParquetColumns(allocator, reader, wanted);
+        defer allocator.free(picked);
+        sample.* = try emptyFromPicked(allocator, reader, picked);
+    }
+    return true;
+}
+
+fn countSumScan(query: sql.Query) bool {
+    if (query.where != null or query.group_by.len != 0 or query.grouping_sets.len != 0) return false;
+    if (query.items.len == 0) return false;
+    for (query.items) |item| {
+        if (item != .agg) return false;
+        switch (item.agg.kind) {
+            .sum, .avg, .count => {},
+            .min, .max => return false,
+        }
+    }
+    return true;
+}
+
+/// COUNT of a dictionary text column: the predicate is applied to each
+/// dictionary entry once, then the index histogram is the row count.
+fn textCountFilter(query: sql.Query) bool {
+    const expr = query.where orelse return false;
+    if (query.group_by.len != 0 or query.grouping_sets.len != 0 or query.hasWindow()) return false;
+    if (aggIsDistinct(query) or query.items.len == 0) return false;
+    const pred = scanPred(expr) orelse return false;
+    for (query.items) |item| {
+        if (item != .agg or item.agg.kind != .count) return false;
+        if (item.agg.arg) |arg| if (!colSame(arg, pred.name)) return false;
+    }
+    return true;
+}
 
 fn globalSliceJob(job: *GSlice) error{Canceled}!void {
     bindCancel(job.cancel);
@@ -2945,28 +4617,130 @@ fn globalSliceJobInner(job: *GSlice) !void {
     defer reader.close();
     const picked = try pickParquetColumns(heap, reader, job.wanted);
     defer heap.free(picked);
-    const ranged = job.row_len > 0;
+    if (job.queue) |q| {
+        while (true) {
+            const i = @atomicRmw(usize, &q.next, .Add, 1, .acq_rel);
+            if (i >= @as(usize, @intCast(q.nrg))) break;
+            const rg: i32 = @intCast(i);
+            try readGlobalSpan(job, reader, picked, rg, rg + 1, 0, 0);
+            if (job.slow) return;
+        }
+    } else try readGlobalSpan(job, reader, picked, job.lo, job.hi, job.row_off, job.row_len);
+}
+
+fn dictValueKept(bytes: []const u8, i: i32, width: i32, as_float: bool, ready: ReadyPred) bool {
+    const off: usize = @as(usize, @intCast(i)) * @as(usize, @intCast(width));
+    if (as_float) {
+        const v: f64 = if (width == 4)
+            @as(f32, @bitCast(std.mem.readInt(u32, bytes[off..][0..4], .little)))
+        else
+            @bitCast(std.mem.readInt(u64, bytes[off..][0..8], .little));
+        return ready.keepF(v);
+    }
+    const v: i64 = if (width == 4)
+        std.mem.readInt(i32, bytes[off..][0..4], .little)
+    else
+        std.mem.readInt(i64, bytes[off..][0..8], .little);
+    return ready.keepI(v);
+}
+
+/// True when the predicate's dictionary contains no passing value, so the
+/// row group contributes nothing. A plain chunk, a decimal, or a dictionary
+/// that does contain a hit returns false and the scan proceeds.
+fn rowGroupDictMiss(reader: parquet.Reader, rg: i32, query: sql.Query) !bool {
+    const expr = query.where orelse return false;
+    const pred = scanPred(expr) orelse return false;
+    const n = reader.numColumns();
+    var col_i: i32 = 0;
+    var found = false;
+    while (col_i < n) : (col_i += 1) {
+        const meta = reader.column(col_i) orelse continue;
+        if (colSame(meta.name, pred.name)) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) return false;
+    const meta = reader.column(col_i) orelse return false;
+    switch (meta.physical_type) {
+        .int32, .int64, .float, .double => {},
+        else => return false,
+    }
+    const logical = parquet.columnLogical(reader, col_i);
+    const lid: parquet.LogicalId = @enumFromInt(logical.id);
+    if (lid == .decimal or lid == .timestamp or lid == .uuid) return false;
+    const dict = parquet.loadFixedDict(reader.handle, rg, col_i) catch return false;
+    const got = dict orelse return false;
+    defer got.deinit();
+    var arena = std.heap.ArenaAllocator.init(reader.allocator);
+    defer arena.deinit();
+    const as_float = meta.physical_type == .float or meta.physical_type == .double;
+    const ready = try prepareScan(pred, as_float, meta.physical_type == .int64, lid == .date, arena.allocator()) orelse return false;
+    const nbytes: usize = @as(usize, @intCast(got.n)) * @as(usize, @intCast(got.width));
+    const bytes = got.ptr[0..nbytes];
+    var i: i32 = 0;
+    while (i < got.n) : (i += 1) {
+        if (dictValueKept(bytes, i, got.width, as_float, ready)) return false;
+    }
+    return true;
+}
+
+fn readGlobalSpan(job: *GSlice, reader: parquet.Reader, picked: []const i32, lo: i32, hi: i32, row_off: i64, row_len: i64) !void {
+    const ranged_now = row_len > 0;
+    if (!ranged_now and hi == lo + 1) {
+        if (takeZoneGroup(job, reader, picked, lo)) return;
+        if (try rowGroupDictMiss(reader, lo, job.query)) return;
+    }
+    const heap = std.heap.smp_allocator;
+    const ranged = row_len > 0;
     const nrg: usize = if (ranged) 0 else @intCast(@max(reader.numRowGroups(), 0));
     var seen: []u8 = &.{};
     if (!ranged and job.query.where != null) seen = try heap.alloc(u8, nrg);
     defer if (seen.len > 0) heap.free(seen);
     if (seen.len > 0) @memset(seen, 0);
     var slice = RgSlice{
-        .lo = job.lo,
-        .hi = job.hi,
+        .lo = lo,
+        .hi = hi,
         .where = job.query.where,
         .stats = job.stats,
         .seen = seen,
     };
     var hook = parquet.RgHook{ .keep = keepRowGroupSlice, .user = &slice };
-    var br = try reader.openBatchFilteredEx(picked, job.vec_size, if (ranged) null else &hook, true);
-    if (ranged) try br.setRowRange(job.row_off, job.row_len);
+    const hist = !ranged and wantIndexHist(reader, picked, job.query);
+    var vec = job.vec_size;
+    if (hist and hi == lo + 1) {
+        if (job.query.where) |expr| if (scanPred(expr)) |pred| {
+            if (findPicked(reader, picked, pred.name)) |pi| {
+                if (parquet.rawColumnStats(reader.handle, lo, picked[pi])) |st| {
+                    if (st.num_values > 0 and st.num_values < std.math.maxInt(i32)) {
+                        const n: i32 = @intCast(st.num_values);
+                        if (n > vec) vec = n;
+                    }
+                } else |_| {}
+            }
+        };
+    }
+    var br = try reader.openBatchFilteredThread(picked, vec, if (ranged) null else &hook, true, true, hist);
+    if (ranged) try br.setRowRange(row_off, row_len);
+    var like_plan: LikePlan = undefined;
+    var plain_scan = PlainScan{};
+    if (hist) if (job.query.where) |w| if (scanPred(w)) |pred| if (pred.form == .like) {
+        like_plan = compileLike(pred.pattern, pred.escape);
+        plain_scan = .{ .plan = &like_plan, .negated = pred.negated, .on = true };
+        br.setPlainPage(glacierPlainPage, &plain_scan);
+    };
+    live_plain = if (plain_scan.on) &plain_scan else null;
+    defer live_plain = null;
     defer br.close();
     while (try br.next()) |rb_val| {
         try checkCancel();
         var rb = rb_val;
         defer rb.deinit();
-        if (rb.numRows() <= 0) continue;
+        if (rb.numRows() <= 0) {
+            plain_scan.matches = 0;
+            plain_scan.rows = 0;
+            continue;
+        }
         if (!try feedGlobalFast(job.states, reader, rb, picked, job.query)) {
             job.slow = true;
             return;
@@ -2991,7 +4765,7 @@ fn parallelParquetGlobal(
     if (file.bytes != null or aws.isRemote(file.path)) return false;
     const width = scanWidth();
     if (width < 2 or aggIsDistinct(query)) return false;
-    if (query.where) |w| if (simplePred(w) == null) return false;
+    if (query.where) |w| if (scanPred(w) == null) return false;
 
     const plan = blk: {
         var reader = try parquet.openLocation(allocator, t, file.path);
@@ -3007,22 +4781,32 @@ fn parallelParquetGlobal(
             }
             if (item.agg.arg) |arg| {
                 const pi = findPicked(reader, picked, arg) orelse return false;
-                if (!numericFileCol(reader, picked[pi])) return false;
+                if (!aggNumericCol(reader, picked[pi])) return false;
             } else if (item.agg.kind != .count) return false;
         }
         if (query.where) |w| {
-            if (simplePred(w)) |p| {
+            if (scanPred(w)) |p| {
                 const pi = findPicked(reader, picked, p.name) orelse return false;
-                if (!numericFileCol(reader, picked[pi])) return false;
+                if (!numericFileCol(reader, picked[pi])) {
+                    if (!textCountFilter(query)) return false;
+                    const meta = reader.column(picked[pi]) orelse return false;
+                    if (meta.physical_type != .byte_array) return false;
+                }
             }
         }
         const nrows = reader.numRows();
         const by_row = n < 2 and nrows >= 65536 and columnsHaveOffsetIndex(reader, picked);
         if (n < 2 and !by_row) return false;
-        break :blk .{ .nrg = n, .nrows = nrows, .by_row = by_row };
+        const groups = if (columnSplitQuery(query)) try buildAggColumns(allocator, reader, query) else null;
+        break :blk .{ .nrg = n, .nrows = nrows, .by_row = by_row, .groups = groups };
     };
+    defer if (plan.groups) |g| freeAggColumns(allocator, g);
+    if (plan.groups) |groups| {
+        if (try parallelGlobalColumns(allocator, t, file.path, query, states, any, sample, stats, wanted, vec_size, groups, plan.nrg, plan.nrows, plan.by_row, width)) return true;
+    }
 
     const n: usize = if (plan.by_row) width else @min(width, @as(usize, @intCast(plan.nrg)));
+    var queue = RgQueue{ .nrg = plan.nrg };
     const jobs = try allocator.alloc(GSlice, n);
     defer allocator.free(jobs);
     const heap = std.heap.smp_allocator;
@@ -3052,28 +4836,22 @@ fn parallelParquetGlobal(
             off += span;
         }
     } else {
-        const base: i32 = @intCast(@divFloor(plan.nrg, @as(i32, @intCast(n))));
-        var extra: i32 = @intCast(@mod(plan.nrg, @as(i32, @intCast(n))));
-        var lo: i32 = 0;
         for (jobs) |*job| {
-            const span = base + if (extra > 0) blk: {
-                extra -= 1;
-                break :blk @as(i32, 1);
-            } else 0;
             job.* = .{
                 .path = file.path,
                 .query = query,
                 .wanted = wanted,
                 .vec_size = vec_size,
-                .lo = lo,
-                .hi = lo + span,
+                .lo = 0,
+                .hi = 0,
                 .stats = stats,
                 .cancel = bound_cancel,
+                .queue = &queue,
             };
-            lo += span;
         }
     }
 
+    const pruned_before: usize = if (stats) |s| s.row_groups_pruned else 0;
     var group: std.Io.Group = .init;
     var joined = false;
     defer if (!joined) group.cancel(t.io);
@@ -3091,10 +4869,13 @@ fn parallelParquetGlobal(
 
     for (jobs) |job| {
         if (job.err) |e| return e;
-        if (job.slow) return false;
+        if (job.slow) {
+            if (stats) |s| s.row_groups_pruned = pruned_before;
+            return false;
+        }
     }
     for (jobs) |job| {
-        for (states, job.states) |*dst, src| mergeAggInto(dst, src);
+        for (states, job.states) |*dst, src| try mergeAggInto(dst, src);
         any.* = any.* or job.any;
     }
     if (any.* and sample.* == null) {
@@ -3118,6 +4899,7 @@ const HSlice = struct {
     row_len: i64 = 0,
     stats: ?*ScanStats,
     cancel: ?*CancelState,
+    queue: ?*RgQueue = null,
     acc: GroupAcc = undefined,
     slow: bool = false,
     err: ?anyerror = null,
@@ -3139,22 +4921,376 @@ fn groupSliceJobInner(job: *HSlice) !void {
     defer reader.close();
     const picked = try pickParquetColumns(heap, reader, job.wanted);
     defer heap.free(picked);
-    const ranged = job.row_len > 0;
+    if (job.queue) |q| {
+        while (true) {
+            const i = @atomicRmw(usize, &q.next, .Add, 1, .acq_rel);
+            if (i >= @as(usize, @intCast(q.nrg))) break;
+            const rg: i32 = @intCast(i);
+            try readGroupSpan(job, reader, picked, rg, rg + 1, 0, 0, &.{});
+            if (job.slow) return;
+        }
+    } else try readGroupSpan(job, reader, picked, job.lo, job.hi, job.row_off, job.row_len, &.{});
+}
+
+fn scatterKeyAt(bytes: [*]const u8, width: i32, i: usize) i64 {
+    if (width == 8) {
+        const p: *const [8]u8 = @ptrCast(bytes + i * 8);
+        return std.mem.readInt(i64, p, .little);
+    }
+    const p: *const [4]u8 = @ptrCast(bytes + i * 4);
+    return std.mem.readInt(i32, p, .little);
+}
+
+fn scatterShape(reader: parquet.Reader, picked: []const i32, query: sql.Query) bool {
+    if (query.where != null or query.group_by.len != 1) return false;
+    const gi = findPicked(reader, picked, query.group_by[0]) orelse return false;
+    const key_meta = reader.column(picked[gi]) orelse return false;
+    if (key_meta.physical_type != .int32 and key_meta.physical_type != .int64) return false;
+    if (!numericFileCol(reader, picked[gi])) return false;
+    var measures: usize = 0;
+    for (query.items) |item| {
+        if (item != .agg) continue;
+        const agg = item.agg;
+        if (agg.distinct) return false;
+        if (agg.kind == .count and agg.arg == null) continue;
+        if (agg.kind != .sum and agg.kind != .avg) return false;
+        const arg = agg.arg orelse return false;
+        const pi = findPicked(reader, picked, arg) orelse return false;
+        const meta = reader.column(picked[pi]) orelse return false;
+        if (meta.physical_type != .float and meta.physical_type != .double) return false;
+        if (!numericFileCol(reader, picked[pi])) return false;
+        measures += 1;
+    }
+    return measures > 0;
+}
+
+fn scatterOne(acc: *GroupAcc, reader: parquet.Reader, picked: []const i32, query: sql.Query, rg: i32) !bool {
+    const gi = findPicked(reader, picked, query.group_by[0]) orelse return false;
+    const key_col = picked[gi];
+    const key_meta = reader.column(key_col) orelse return false;
+    const Part = struct {
+        ui: usize,
+        kind: sql.AggKind,
+        got: parquet.GroupSum,
+    };
+    var parts: std.ArrayList(Part) = .empty;
+    defer {
+        for (parts.items) |p| p.got.deinit();
+        parts.deinit(std.heap.smp_allocator);
+    }
+    var ui: usize = 0;
+    for (query.items) |item| {
+        if (item != .agg) continue;
+        const agg = item.agg;
+        if (!(agg.kind == .count and agg.arg == null)) {
+            const arg = agg.arg orelse return false;
+            const pi = findPicked(reader, picked, arg) orelse return false;
+            const got = try parquet.groupScatter(reader.handle, rg, key_col, picked[pi]) orelse return false;
+            parts.append(std.heap.smp_allocator, .{ .ui = ui, .kind = agg.kind, .got = got }) catch |err| {
+                got.deinit();
+                return err;
+            };
+        }
+        ui += 1;
+    }
+    if (parts.items.len == 0) return false;
+    const base = parts.items[0].got;
+    const nslots: usize = base.nslots;
+    if (nslots == 0) return true;
+    const key_bytes = base.key orelse return error.ParquetOpenFailed;
+    const base_counts = base.counts orelse return error.ParquetOpenFailed;
+    for (parts.items) |p| {
+        if (p.got.nslots != base.nslots or p.got.key_width != base.key_width) return error.ParquetOpenFailed;
+        const counts = p.got.counts orelse return error.ParquetOpenFailed;
+        var i: usize = 0;
+        while (i < nslots) : (i += 1) {
+            if (counts[i] != base_counts[i]) return error.ParquetOpenFailed;
+        }
+    }
+    acc.key_dt = if (key_meta.physical_type == .int32) .int32 else .int64;
+    const logical = parquet.columnLogical(reader, key_col);
+    if (@as(parquet.LogicalId, @enumFromInt(logical.id)) == .date) acc.key_date = true;
+    acc.sum_float = true;
+    var i: usize = 0;
+    while (i < nslots) : (i += 1) {
+        if ((i & 65535) == 0) try checkCancel();
+        const n = base_counts[i];
+        if (n == 0) continue;
+        const sts = try acc.touchInt(scatterKeyAt(key_bytes, base.key_width, i), query);
+        var aj: usize = 0;
+        for (query.items) |item| {
+            if (item != .agg) continue;
+            if (item.agg.kind == .count and item.agg.arg == null) {
+                try commitGroupedNum(&sts[aj], .count, n, 0, 0, 0, 0, false, false);
+            }
+            aj += 1;
+        }
+        for (parts.items) |p| {
+            const sums = p.got.sums orelse return error.ParquetOpenFailed;
+            try commitGroupedNum(&sts[p.ui], p.kind, n, 0, sums[i], 0, 0, true, false);
+        }
+    }
+    return true;
+}
+
+fn foldMultiDict(
+    acc: *GroupAcc,
+    reader: parquet.Reader,
+    rb: parquet.RowBatch,
+    picked: []const i32,
+    query: sql.Query,
+    alloc: std.mem.Allocator,
+) !bool {
+    if (acc.kind == .ints or !dictTextShape(query)) return false;
+    const KeyD = struct {
+        indices: []const u32,
+        nd: usize,
+        dict: parquet.RowBatch.DictCol,
+    };
+    const Meas = struct {
+        ui: usize,
+        kind: sql.AggKind,
+        col: NumCol,
+        is_float: bool,
+        is_date: bool,
+    };
+    const Slot = struct {
+        sum_i: i128 = 0,
+        sum_f: f64 = 0,
+        ext_i: i64 = 0,
+        ext_f: f64 = 0,
+        seen: bool = false,
+    };
+    var keys: std.ArrayList(KeyD) = .empty;
+    defer keys.deinit(alloc);
+    var nrows: usize = 0;
+    for (query.group_by) |gname| {
+        const pi = findPicked(reader, picked, gname) orelse return false;
+        const meta = reader.column(picked[pi]) orelse return error.ParquetOpenFailed;
+        if (meta.physical_type != .byte_array) return false;
+        const d = rb.columnDictionary(@intCast(pi)) orelse return false;
+        if (d.histogram or d.offsets == null or d.dict_count <= 0) return false;
+        const n: usize = d.indices.len;
+        if (bitmapHasNull(d.nulls, n)) return false;
+        if (keys.items.len == 0) nrows = n else if (n != nrows) return false;
+        try keys.append(alloc, .{ .indices = d.indices, .nd = @intCast(d.dict_count), .dict = d });
+    }
+    if (keys.items.len == 0 or nrows == 0) return false;
+    var prod: usize = 1;
+    for (keys.items) |k| {
+        if (k.nd == 0 or prod > (1 << 20) / k.nd) return false;
+        prod *= k.nd;
+    }
+    var meases: std.ArrayList(Meas) = .empty;
+    defer meases.deinit(alloc);
+    var ui: usize = 0;
+    for (query.items) |item| {
+        if (item != .agg) continue;
+        const agg = item.agg;
+        if (agg.kind == .count and agg.arg == null) {
+            ui += 1;
+            continue;
+        }
+        const arg = agg.arg orelse return false;
+        const pi = findPicked(reader, picked, arg) orelse return false;
+        const col = try loadNumCol(alloc, reader, rb, pi, picked[pi]) orelse return false;
+        if (col.is_decimal or col.hist or col.n != nrows) return false;
+        if (bitmapHasNull(col.nulls, col.n)) return false;
+        const is_float = col.kind == .f32 or col.kind == .f64;
+        if (is_float) acc.sum_float = true;
+        try meases.append(alloc, .{
+            .ui = ui,
+            .kind = agg.kind,
+            .col = col,
+            .is_float = is_float,
+            .is_date = col.is_date,
+        });
+        ui += 1;
+    }
+    const nmeas = meases.items.len;
+    const counts = try alloc.alloc(u64, prod);
+    defer alloc.free(counts);
+    @memset(counts, 0);
+    const slots = try alloc.alloc(Slot, prod * nmeas);
+    defer alloc.free(slots);
+    @memset(slots, .{});
+    var plain_f64 = nmeas > 0;
+    for (meases.items) |m| {
+        if ((m.kind != .sum and m.kind != .avg) or m.col.dict or m.col.kind != .f64) plain_f64 = false;
+    }
+    var row: usize = 0;
+    if (plain_f64) {
+        while (row < nrows) : (row += 1) {
+            if ((row & 65535) == 0) try checkCancel();
+            var slot: usize = 0;
+            var stride: usize = 1;
+            for (keys.items) |k| {
+                const ix: usize = k.indices[row];
+                if (ix >= k.nd) return error.ParquetOpenFailed;
+                slot += ix * stride;
+                stride *= k.nd;
+            }
+            counts[slot] += 1;
+            for (meases.items, 0..) |m, mi| slots[slot * nmeas + mi].sum_f += m.col.f64s[row];
+        }
+    } else {
+        while (row < nrows) : (row += 1) {
+            if ((row & 65535) == 0) try checkCancel();
+            var slot: usize = 0;
+            var stride: usize = 1;
+            for (keys.items) |k| {
+                const ix: usize = k.indices[row];
+                if (ix >= k.nd) return error.ParquetOpenFailed;
+                slot += ix * stride;
+                stride *= k.nd;
+            }
+            counts[slot] += 1;
+            for (meases.items, 0..) |m, mi| {
+                const st = &slots[slot * nmeas + mi];
+                switch (m.kind) {
+                    .count => {},
+                    .sum, .avg => if (m.is_float) {
+                        st.sum_f += m.col.atF64(row) orelse return error.ParquetOpenFailed;
+                    } else {
+                        st.sum_i = try addI128(st.sum_i, m.col.atI64(row) orelse return error.ParquetOpenFailed);
+                    },
+                    .min, .max => if (m.is_float) {
+                        const fv = m.col.atF64(row) orelse return error.ParquetOpenFailed;
+                        if (!st.seen or (m.kind == .min and fv < st.ext_f) or (m.kind == .max and fv > st.ext_f)) st.ext_f = fv;
+                        st.seen = true;
+                    } else {
+                        const iv = m.col.atI64(row) orelse return error.ParquetOpenFailed;
+                        if (!st.seen or (m.kind == .min and iv < st.ext_i) or (m.kind == .max and iv > st.ext_i)) st.ext_i = iv;
+                        st.seen = true;
+                    },
+                }
+            }
+        }
+    }
+    var slot: usize = 0;
+    while (slot < prod) : (slot += 1) {
+        if (counts[slot] == 0) continue;
+        const texts = try alloc.alloc([]const u8, keys.items.len);
+        defer alloc.free(texts);
+        var rest = slot;
+        for (keys.items, 0..) |k, ki| {
+            const ix = rest % k.nd;
+            rest /= k.nd;
+            texts[ki] = dictBytes(k.dict, ix) orelse return error.ParquetOpenFailed;
+        }
+        const sts = if (texts.len == 1)
+            try acc.touchUtf8(texts[0], query)
+        else
+            try acc.touchFields(texts, query);
+        var aj: usize = 0;
+        for (query.items) |item| {
+            if (item != .agg) continue;
+            if (item.agg.kind == .count and item.agg.arg == null) {
+                try commitGroupedNum(&sts[aj], .count, counts[slot], 0, 0, 0, 0, false, false);
+            }
+            aj += 1;
+        }
+        for (meases.items, 0..) |m, mi| {
+            const st = slots[slot * nmeas + mi];
+            try commitGroupedNum(&sts[m.ui], m.kind, counts[slot], st.sum_i, st.sum_f, st.ext_i, st.ext_f, m.is_float, m.is_date);
+        }
+    }
+    return true;
+}
+
+fn executeMultiDictAgg(
+    allocator: std.mem.Allocator,
+    t: vfs.Transport,
+    files: []const iceberg.DataFile,
+    query: sql.Query,
+    stats: ?*ScanStats,
+    wanted: ?[]const []const u8,
+    vec_size: i32,
+) !?Batch {
+    if (query.group_by.len < 2 or !dictTextShape(query)) return null;
+    for (files) |file| {
+        if (file.format != .parquet or file.bytes != null or aws.isRemote(file.path)) return null;
+    }
+    try validateAgg(query);
+    var acc = GroupAcc{ .alloc = allocator };
+    defer acc.deinit();
+    for (files) |file| {
+        try checkCancel();
+        if (try parallelParquetGroups(allocator, t, file, query, &acc, stats, wanted, vec_size)) continue;
+        var reader = try parquet.openLocation(allocator, t, file.path);
+        defer reader.close();
+        const picked = try pickParquetColumns(allocator, reader, wanted);
+        defer allocator.free(picked);
+        const nrg = reader.numRowGroups();
+        var job = HSlice{
+            .path = file.path,
+            .query = query,
+            .wanted = wanted,
+            .vec_size = vec_size,
+            .lo = 0,
+            .hi = nrg,
+            .stats = stats,
+            .cancel = bound_cancel,
+            .acc = .{ .alloc = allocator },
+        };
+        defer job.acc.deinit();
+        try readGroupSpan(&job, reader, picked, 0, nrg, 0, 0, &.{});
+        if (job.err) |e| return e;
+        if (job.slow or job.acc.kind == .ints) return null;
+        acc.sum_float = acc.sum_float or job.acc.sum_float;
+        acc.key_dt = .utf8;
+        var it = job.acc.strs.iterator();
+        while (it.next()) |e| {
+            const dst = try acc.touchBlob(e.key_ptr.*, query);
+            for (dst, e.value_ptr.*) |*d, s| {
+                var src = s;
+                if (src.is_str) {
+                    src.min_s = try acc.alloc.dupe(u8, src.min_s);
+                    src.max_s = try acc.alloc.dupe(u8, src.max_s);
+                }
+                try mergeAggInto(d, src);
+            }
+        }
+    }
+    if (stats) |s| s.files_opened += files.len;
+    var batch = try finishGroups(allocator, &acc, query);
+    if (query.having) |expr| batch = try filterExpr(allocator, batch, expr, query);
+    return try applyTail(allocator, batch, query, .{ .where_done = true, .agg_done = true });
+}
+
+fn readGroupSpan(job: *HSlice, reader: parquet.Reader, picked: []const i32, lo: i32, hi: i32, row_off: i64, row_len: i64, ids: []const i32) !void {
+    if (row_len == 0 and ids.len == 0 and scatterShape(reader, picked, job.query)) {
+        var rg = lo;
+        while (rg < hi) : (rg += 1) {
+            try checkCancel();
+            if (!try scatterOne(&job.acc, reader, picked, job.query, rg)) {
+                try readGroupBatches(job, reader, picked, rg, rg + 1, 0, 0, &.{});
+            }
+        }
+        return;
+    }
+    try readGroupBatches(job, reader, picked, lo, hi, row_off, row_len, ids);
+}
+
+fn readGroupBatches(job: *HSlice, reader: parquet.Reader, picked: []const i32, lo: i32, hi: i32, row_off: i64, row_len: i64, ids: []const i32) !void {
+    const heap = std.heap.smp_allocator;
+    const ranged = row_len > 0 and ids.len == 0;
     const nrg: usize = if (ranged) 0 else @intCast(@max(reader.numRowGroups(), 0));
     var seen: []u8 = &.{};
     if (!ranged and job.query.where != null) seen = try heap.alloc(u8, nrg);
     defer if (seen.len > 0) heap.free(seen);
     if (seen.len > 0) @memset(seen, 0);
     var slice = RgSlice{
-        .lo = job.lo,
-        .hi = job.hi,
+        .lo = lo,
+        .hi = hi,
+        .ids = ids,
         .where = job.query.where,
         .stats = job.stats,
         .seen = seen,
     };
     var hook = parquet.RgHook{ .keep = keepRowGroupSlice, .user = &slice };
-    var br = try reader.openBatchFilteredEx(picked, job.vec_size, if (ranged) null else &hook, true);
-    if (ranged) try br.setRowRange(job.row_off, job.row_len);
+    var br = try reader.openBatchFilteredThread(picked, job.vec_size, if (ranged) null else &hook, true, true, false);
+    if (ranged) try br.setRowRange(row_off, row_len);
     defer br.close();
     var scratch = std.heap.ArenaAllocator.init(heap);
     defer scratch.deinit();
@@ -3163,7 +5299,12 @@ fn groupSliceJobInner(job: *HSlice) !void {
         var rb = rb_val;
         defer rb.deinit();
         if (rb.numRows() <= 0) continue;
-        if (!try foldGroupBatch(&job.acc, reader, rb, picked, job.query, scratch.allocator())) {
+        if (job.query.group_by.len > 1) {
+            if (!try foldMultiDict(&job.acc, reader, rb, picked, job.query, scratch.allocator())) {
+                job.slow = true;
+                return;
+            }
+        } else if (!try foldGroupBatch(&job.acc, reader, rb, picked, job.query, scratch.allocator())) {
             job.slow = true;
             return;
         }
@@ -3183,7 +5324,7 @@ fn parallelParquetGroups(
 ) !bool {
     if (comptime builtin.cpu.arch == .wasm32 or builtin.single_threaded) return false;
     if (file.bytes != null or aws.isRemote(file.path)) return false;
-    if (!hashAggFast(query)) return false;
+    if (!hashAggFast(query) and !(query.group_by.len > 1 and dictTextShape(query))) return false;
     const width = scanWidth();
     if (width < 2) return false;
 
@@ -3194,16 +5335,23 @@ fn parallelParquetGroups(
         const picked = try pickParquetColumns(allocator, reader, wanted);
         defer allocator.free(picked);
         const gi = findPicked(reader, picked, query.group_by[0]) orelse return false;
-        if (!numericFileCol(reader, picked[gi])) return false;
+        if (!groupFileCol(reader, picked[gi])) return false;
+        if (query.group_by.len > 1) {
+            for (query.group_by) |gname| {
+                const gj = findPicked(reader, picked, gname) orelse return false;
+                const meta = reader.column(picked[gj]) orelse return false;
+                if (meta.physical_type != .byte_array) return false;
+            }
+        }
         for (query.items) |item| {
             if (item != .agg) continue;
             if (item.agg.arg) |arg| {
                 const pi = findPicked(reader, picked, arg) orelse return false;
-                if (!numericFileCol(reader, picked[pi])) return false;
+                if (!groupFileCol(reader, picked[pi])) return false;
             }
         }
         if (query.where) |w| {
-            if (simplePred(w)) |p| {
+            if (scanPred(w)) |p| {
                 const pi = findPicked(reader, picked, p.name) orelse return false;
                 if (!numericFileCol(reader, picked[pi])) return false;
             } else return false;
@@ -3215,6 +5363,7 @@ fn parallelParquetGroups(
     };
 
     const n: usize = if (plan.by_row) width else @min(width, @as(usize, @intCast(plan.nrg)));
+    var queue = RgQueue{ .nrg = plan.nrg };
     const jobs = try allocator.alloc(HSlice, n);
     defer allocator.free(jobs);
     defer for (jobs) |*job| job.acc.deinit();
@@ -3244,26 +5393,19 @@ fn parallelParquetGroups(
             off += span;
         }
     } else {
-        const base: i32 = @intCast(@divFloor(plan.nrg, @as(i32, @intCast(n))));
-        var extra: i32 = @intCast(@mod(plan.nrg, @as(i32, @intCast(n))));
-        var lo: i32 = 0;
         for (jobs) |*job| {
-            const span = base + if (extra > 0) blk: {
-                extra -= 1;
-                break :blk @as(i32, 1);
-            } else 0;
             job.* = .{
                 .path = file.path,
                 .query = query,
                 .wanted = wanted,
                 .vec_size = vec_size,
-                .lo = lo,
-                .hi = lo + span,
+                .lo = 0,
+                .hi = 0,
                 .stats = stats,
                 .cancel = bound_cancel,
+                .queue = &queue,
                 .acc = .{ .alloc = std.heap.smp_allocator },
             };
-            lo += span;
         }
     }
 
@@ -3288,12 +5430,34 @@ fn parallelParquetGroups(
     }
     for (jobs) |job| {
         acc.sum_float = acc.sum_float or job.acc.sum_float;
-        if (job.acc.kind != .ints) continue;
-        acc.key_dt = job.acc.key_dt;
-        var it = job.acc.ints.iterator();
-        while (it.next()) |e| {
-            const dst = try acc.touchInt(e.key_ptr.*, query);
-            for (dst, e.value_ptr.*) |*d, s| mergeAggInto(d, s);
+        if (job.acc.kind == .ints) {
+            acc.key_dt = job.acc.key_dt;
+            acc.key_date = acc.key_date or job.acc.key_date;
+            var it = job.acc.ints.iterator();
+            while (it.next()) |e| {
+                const dst = try acc.touchInt(e.key_ptr.*, query);
+                for (dst, e.value_ptr.*) |*d, s| try mergeAggInto(d, s);
+            }
+        } else if (job.acc.kind == .strs) {
+            acc.key_dt = .utf8;
+            var it = job.acc.strs.iterator();
+            while (it.next()) |e| {
+                const raw = e.key_ptr.*;
+                const dst = if (query.group_by.len > 1)
+                    try acc.touchBlob(raw, query)
+                else if (raw.len > 0 and raw[0] == 1)
+                    try acc.touchUtf8(raw[1..], query)
+                else
+                    try acc.touchUtf8("", query);
+                for (dst, e.value_ptr.*) |*d, s| {
+                    var src = s;
+                    if (src.is_str) {
+                        src.min_s = try acc.alloc.dupe(u8, src.min_s);
+                        src.max_s = try acc.alloc.dupe(u8, src.max_s);
+                    }
+                    try mergeAggInto(d, src);
+                }
+            }
         }
     }
     return true;
@@ -3374,6 +5538,134 @@ fn executeHashAgg(
     return applyTail(allocator, batch, query, .{ .where_done = true, .agg_done = true });
 }
 
+fn dictBytes(dict: parquet.RowBatch.DictCol, ix: usize) ?[]const u8 {
+    const offs = dict.offsets orelse return null;
+    if (ix >= @as(usize, @intCast(dict.dict_count))) return null;
+    const at: usize = offs[ix];
+    const len = std.mem.readInt(u32, dict.dict_ptr[at..][0..4], .little);
+    return dict.dict_ptr[at + 4 ..][0..len];
+}
+
+const DictRank = struct {
+    dict: parquet.RowBatch.DictCol,
+    fn less(ctx: DictRank, a: u32, b: u32) bool {
+        const sa = dictBytes(ctx.dict, a) orelse return false;
+        const sb = dictBytes(ctx.dict, b) orelse return false;
+        return std.mem.order(u8, sa, sb) == .lt;
+    }
+};
+
+fn rankDict(dict: parquet.RowBatch.DictCol, alloc: std.mem.Allocator) ![]u32 {
+    const n: usize = @intCast(dict.dict_count);
+    const order = try alloc.alloc(u32, n);
+    var i: usize = 0;
+    while (i < n) : (i += 1) order[i] = @intCast(i);
+    std.mem.sort(u32, order, DictRank{ .dict = dict }, DictRank.less);
+    const rank = try alloc.alloc(u32, n);
+    for (order, 0..) |ix, pos| rank[ix] = @intCast(pos);
+    return rank;
+}
+
+fn keepStrExtreme(st: *AggState, kind: sql.AggKind, text: []const u8, alloc: std.mem.Allocator) !void {
+    const cur = if (kind == .min) st.min_s else st.max_s;
+    const ord = std.mem.order(u8, text, cur);
+    const replace = !st.inited or (kind == .min and ord == .lt) or (kind == .max and ord == .gt);
+    if (replace) {
+        const owned = try alloc.dupe(u8, text);
+        if (kind == .min) st.min_s = owned else st.max_s = owned;
+    }
+    st.is_str = true;
+    st.inited = true;
+}
+
+fn foldDictText(
+    acc: *GroupAcc,
+    reader: parquet.Reader,
+    rb: parquet.RowBatch,
+    picked: []const i32,
+    gi: usize,
+    query: sql.Query,
+    alloc: std.mem.Allocator,
+) !bool {
+    if (query.where != null) return false;
+    const key_dict = rb.columnDictionary(@intCast(gi)) orelse return false;
+    if (key_dict.offsets == null or key_dict.dict_count <= 0) return false;
+    const nrows = key_dict.indices.len;
+    if (bitmapHasNull(key_dict.nulls, nrows)) return false;
+    const nd: usize = @intCast(key_dict.dict_count);
+
+    const Use = struct {
+        kind: sql.AggKind,
+        dict: parquet.RowBatch.DictCol = undefined,
+        rank: []const u32 = &.{},
+        valued: bool = false,
+    };
+    var uses: std.ArrayList(Use) = .empty;
+    for (query.items) |item| {
+        if (item != .agg) continue;
+        const agg = item.agg;
+        if (agg.kind == .count and agg.arg == null) {
+            try uses.append(alloc, .{ .kind = .count });
+            continue;
+        }
+        if (agg.kind != .min and agg.kind != .max) return false;
+        const arg = agg.arg orelse return false;
+        const pi = findPicked(reader, picked, arg) orelse return false;
+        const meta = reader.column(picked[pi]) orelse return error.ParquetOpenFailed;
+        if (meta.physical_type != .byte_array) return false;
+        const vd = rb.columnDictionary(@intCast(pi)) orelse return false;
+        if (vd.offsets == null or vd.indices.len != nrows) return false;
+        if (bitmapHasNull(vd.nulls, nrows)) return false;
+        const rank = try rankDict(vd, alloc);
+        try uses.append(alloc, .{ .kind = agg.kind, .dict = vd, .rank = rank, .valued = true });
+    }
+    if (uses.items.len == 0) return false;
+
+    const counts = try alloc.alloc(u64, nd);
+    @memset(counts, 0);
+    const nuse = uses.items.len;
+    const best = try alloc.alloc(u32, nd * nuse);
+    const saw = try alloc.alloc(u8, nd * nuse);
+    @memset(saw, 0);
+
+    var row: usize = 0;
+    while (row < nrows) : (row += 1) {
+        const ki: usize = key_dict.indices[row];
+        if (ki >= nd) return error.ParquetOpenFailed;
+        counts[ki] += 1;
+        for (uses.items, 0..) |u, ui| {
+            if (!u.valued) continue;
+            const vi = u.dict.indices[row];
+            if (vi >= u.rank.len) return error.ParquetOpenFailed;
+            const slot = ki * nuse + ui;
+            if (saw[slot] == 0 or switch (u.kind) {
+                .min => u.rank[vi] < u.rank[best[slot]],
+                .max => u.rank[vi] > u.rank[best[slot]],
+                else => false,
+            }) {
+                best[slot] = vi;
+                saw[slot] = 1;
+            }
+        }
+    }
+
+    var ki: usize = 0;
+    while (ki < nd) : (ki += 1) {
+        if (counts[ki] == 0) continue;
+        const text = dictBytes(key_dict, ki) orelse return error.ParquetOpenFailed;
+        const sts = try acc.touchUtf8(text, query);
+        for (uses.items, 0..) |u, ui| {
+            const st = &sts[ui];
+            st.count += counts[ki];
+            if (!u.valued) continue;
+            const vi = best[ki * nuse + ui];
+            const extreme = dictBytes(u.dict, vi) orelse return error.ParquetOpenFailed;
+            try keepStrExtreme(st, u.kind, extreme, acc.alloc);
+        }
+    }
+    return true;
+}
+
 fn foldGroupBatch(
     acc: *GroupAcc,
     reader: parquet.Reader,
@@ -3384,84 +5676,161 @@ fn foldGroupBatch(
 ) !bool {
     const gname = query.group_by[0];
     const gi = findPicked(reader, picked, gname) orelse return false;
-    const pred: ?SimplePred = if (query.where) |w| simplePred(w) orelse return false else null;
+    const key_meta = reader.column(picked[gi]) orelse return error.ParquetOpenFailed;
+    if (key_meta.physical_type == .byte_array) {
+        if (acc.kind == .ints) return false;
+        if (try foldDictText(acc, reader, rb, picked, gi, query, alloc)) return true;
+        return foldMultiDict(acc, reader, rb, picked, query, alloc);
+    }
+    const filt: ?ScanPred = if (query.where) |w| scanPred(w) orelse return false else null;
     const key = try loadNumCol(alloc, reader, rb, gi, picked[gi]) orelse return false;
+    if (key.is_decimal) return false;
     if (key.kind != .i32 and key.kind != .i64) return false;
     acc.key_dt = if (key.kind == .i32) .int32 else .int64;
+    if (key.is_date) acc.key_date = true;
     if (acc.kind == .strs) return false;
 
-    var value_i: ?usize = null;
-    var value_name: ?[]const u8 = null;
-    var has_extreme = false;
+    const Use = struct {
+        kind: sql.AggKind,
+        name: []const u8 = "",
+        col: ?NumCol = null,
+    };
+    var uses: std.ArrayList(Use) = .empty;
     for (query.items) |item| {
         if (item != .agg) continue;
-        if (item.agg.kind == .min or item.agg.kind == .max) has_extreme = true;
-        if (item.agg.arg) |arg| {
+        const agg = item.agg;
+        if (agg.arg) |arg| {
             const pi = findPicked(reader, picked, arg) orelse return false;
-            if (value_i) |v| {
-                if (v != pi) return false;
-            } else {
-                value_i = pi;
-                value_name = arg;
-            }
-        }
-    }
-    var val: ?NumCol = null;
-    if (value_i) |pi| {
-        const loaded = try loadNumCol(alloc, reader, rb, pi, picked[pi]) orelse return false;
-        if (loaded.n != key.n) return false;
-        if (loaded.kind == .f32 or loaded.kind == .f64) acc.sum_float = true;
-        val = loaded;
-    }
-    if (pred) |p| {
-        const on_key = colSame(p.name, gname);
-        const on_val = if (value_name) |vn| colSame(p.name, vn) else false;
-        if (!on_key and !on_val) return false;
+            const loaded = try loadNumCol(alloc, reader, rb, pi, picked[pi]) orelse return false;
+            if (loaded.is_decimal) return false;
+            if (loaded.n != key.n) return false;
+            if (loaded.kind == .f32 or loaded.kind == .f64) acc.sum_float = true;
+            try uses.append(alloc, .{ .kind = agg.kind, .name = arg, .col = loaded });
+        } else if (agg.kind == .count) {
+            try uses.append(alloc, .{ .kind = .count });
+        } else return false;
     }
 
-    const key_null = bitmapHasNull(key.nulls, key.n);
-    const val_null = if (val) |v| bitmapHasNull(v.nulls, v.n) else false;
+    var pred_on_key = false;
+    var pred_ui: ?usize = null;
+    if (filt) |p| {
+        if (colSame(p.name, gname)) {
+            pred_on_key = true;
+        } else {
+            for (uses.items, 0..) |u, ui| {
+                if (u.col != null and colSame(p.name, u.name)) {
+                    pred_ui = ui;
+                    break;
+                }
+            }
+            if (pred_ui == null) return false;
+        }
+    }
+    var ready = ReadyPred{};
+    var pred_float = false;
+    if (filt) |p| {
+        if (pred_on_key) {
+            ready = try prepareScan(p, false, key.kind == .i64, key.is_date, alloc) orelse return false;
+        } else if (pred_ui) |ui| {
+            const c = uses.items[ui].col.?;
+            pred_float = c.kind == .f32 or c.kind == .f64;
+            ready = try prepareScan(p, pred_float, c.kind == .i64, c.is_date, alloc) orelse return false;
+        }
+    }
+
+    if (bitmapHasNull(key.nulls, key.n)) return false;
+    for (uses.items) |u| if (u.col) |c| {
+        if (bitmapHasNull(c.nulls, c.n)) return false;
+    };
+
     const key_int_dict = key.dict and (key.kind == .i32 or key.kind == .i64);
-    const val_dict_num = if (val) |v| v.dict and (v.kind == .i32 or v.kind == .i64 or v.kind == .f32 or v.kind == .f64) else false;
-    const scatter = !has_extreme and !key_null and !val_null and key_int_dict and val_dict_num and (pred == null or colSame(pred.?.name, gname));
-    if (scatter) {
-        const vc = val.?;
+    if (key_int_dict and pred_ui == null) {
         const nkeys: usize = if (key.kind == .i32) key.i32s.len else key.i64s.len;
+        const nuse = uses.items.len;
         const counts = try alloc.alloc(u64, nkeys);
         @memset(counts, 0);
-        const as_float = vc.kind == .f32 or vc.kind == .f64;
-        const sums_f: ?[]f64 = if (as_float) try alloc.alloc(f64, nkeys) else null;
-        const sums_i: ?[]i64 = if (as_float) null else try alloc.alloc(i64, nkeys);
-        if (sums_f) |buf| @memset(buf, 0);
-        if (sums_i) |buf| @memset(buf, 0);
-        const lit_i: i64 = if (pred) |p| intLit(p.lit) orelse return false else 0;
-        if (!as_float and key.kind == .i64 and vc.kind == .i64 and pred == null) {
-            const vals: [*]const i64 = vc.i64s.ptr;
-            for (key.idx, vc.idx) |ki, vi| {
-                if (ki >= nkeys) return error.ParquetOpenFailed;
-                if (builtin.mode == .Debug and vi >= vc.i64s.len) return error.ParquetOpenFailed;
-                counts[ki] += 1;
-                sums_i.?[ki] += vals[vi];
+        const Slot = struct {
+            sum_i: i128 = 0,
+            sum_f: f64 = 0,
+            ext_i: i64 = 0,
+            ext_f: f64 = 0,
+            is_float: bool = false,
+            seen: bool = false,
+        };
+        const slots = try alloc.alloc(Slot, nkeys * nuse);
+        @memset(slots, .{});
+        var row: usize = 0;
+        while (row < key.n) : (row += 1) {
+            if ((row & 65535) == 0) try checkCancel();
+            const ki: usize = key.idx[row];
+            if (ki >= nkeys) return error.ParquetOpenFailed;
+            if (filt != null) {
+                const kv = key.atI64(row) orelse return error.ParquetOpenFailed;
+                if (!ready.keepI(kv)) continue;
             }
-        } else {
-            for (key.idx, vc.idx) |ki, vi| {
-                if (ki >= nkeys) return error.ParquetOpenFailed;
-                if (pred) |p| {
-                    const kv = dictIntAt(key, ki) orelse return error.ParquetOpenFailed;
-                    if (!cmpI64(p.op, kv, lit_i)) continue;
-                }
-                if (as_float) {
-                    const fv: f64 = switch (vc.kind) {
-                        .f64 => if (vi >= vc.f64s.len) return error.ParquetOpenFailed else vc.f64s[vi],
-                        .f32 => if (vi >= vc.f32s.len) return error.ParquetOpenFailed else vc.f32s[vi],
-                        else => return error.ParquetOpenFailed,
-                    };
-                    counts[ki] += 1;
-                    sums_f.?[ki] += fv;
-                } else {
-                    const iv = dictIntAt(vc, vi) orelse return error.ParquetOpenFailed;
-                    counts[ki] += 1;
-                    sums_i.?[ki] += iv;
+            counts[ki] += 1;
+            for (uses.items, 0..) |u, ui| {
+                const c = u.col orelse continue;
+                const slot = &slots[ki * nuse + ui];
+                const is_float = c.kind == .f32 or c.kind == .f64;
+                slot.is_float = is_float;
+                switch (u.kind) {
+                    .count => {},
+                    .sum, .avg => {
+                        if (is_float) {
+                            const fv: f64 = if (c.dict) blk: {
+                                const ix = c.idx[row];
+                                switch (c.kind) {
+                                    .f64 => {
+                                        if (ix >= c.f64s.len) return error.ParquetOpenFailed;
+                                        break :blk c.f64s[ix];
+                                    },
+                                    .f32 => {
+                                        if (ix >= c.f32s.len) return error.ParquetOpenFailed;
+                                        break :blk c.f32s[ix];
+                                    },
+                                    else => return error.ParquetOpenFailed,
+                                }
+                            } else switch (c.kind) {
+                                .f64 => c.f64s[row],
+                                .f32 => c.f32s[row],
+                                else => return error.ParquetOpenFailed,
+                            };
+                            slot.sum_f += fv;
+                        } else {
+                            const iv: i64 = if (c.dict) blk: {
+                                const ix = c.idx[row];
+                                switch (c.kind) {
+                                    .i32 => {
+                                        if (ix >= c.i32s.len) return error.ParquetOpenFailed;
+                                        break :blk c.i32s[ix];
+                                    },
+                                    .i64 => {
+                                        if (ix >= c.i64s.len) return error.ParquetOpenFailed;
+                                        break :blk c.i64s[ix];
+                                    },
+                                    else => return error.ParquetOpenFailed,
+                                }
+                            } else switch (c.kind) {
+                                .i32 => c.i32s[row],
+                                .i64 => c.i64s[row],
+                                else => return error.ParquetOpenFailed,
+                            };
+                            slot.sum_i = try addI128(slot.sum_i, iv);
+                        }
+                    },
+                    .min, .max => {
+                        if (is_float) {
+                            const fv = c.atF64(row) orelse return error.ParquetOpenFailed;
+                            if (!slot.seen or (u.kind == .min and fv < slot.ext_f) or (u.kind == .max and fv > slot.ext_f))
+                                slot.ext_f = fv;
+                        } else {
+                            const iv = c.atI64(row) orelse return error.ParquetOpenFailed;
+                            if (!slot.seen or (u.kind == .min and iv < slot.ext_i) or (u.kind == .max and iv > slot.ext_i))
+                                slot.ext_i = iv;
+                        }
+                        slot.seen = true;
+                    },
                 }
             }
         }
@@ -3470,44 +5839,47 @@ fn foldGroupBatch(
             if (counts[i] == 0) continue;
             const k = dictIntAt(key, @intCast(i)) orelse return error.ParquetOpenFailed;
             const sts = try acc.touchInt(k, query);
-            if (as_float) applyPartial(sts, query, counts[i], sums_f.?[i], 0, true) else applyPartial(sts, query, counts[i], 0, sums_i.?[i], false);
+            for (uses.items, 0..) |u, ui| {
+                const slot = slots[i * nuse + ui];
+                const n: u64 = if (u.col == null) counts[i] else if (slot.seen or u.kind == .sum or u.kind == .avg or u.kind == .count) counts[i] else 0;
+                const date_unit = if (u.col) |c| c.is_date else false;
+                try commitGroupedNum(&sts[ui], u.kind, n, slot.sum_i, slot.sum_f, slot.ext_i, slot.ext_f, slot.is_float, date_unit);
+            }
         }
         return true;
     }
 
-    if (key_null or val_null) return false;
     var row: usize = 0;
     while (row < key.n) : (row += 1) {
-        const kv = key.atI64(row) orelse continue;
-        if (pred) |p| {
-            if (colSame(p.name, gname)) {
-                if (!predKeepI64(p, kv)) continue;
-            } else if (val) |vc| {
-                if (vc.kind == .f32 or vc.kind == .f64) {
-                    const fv = vc.atF64(row) orelse continue;
-                    const lit: f64 = switch (p.lit) {
-                        .int => |iv| @floatFromInt(iv),
-                        .float => |f| f,
-                        else => return false,
-                    };
-                    if (!cmpF64(p.op, fv, lit)) continue;
+        const kv = key.atI64(row) orelse return error.ParquetOpenFailed;
+        if (filt != null) {
+            if (pred_on_key) {
+                if (!ready.keepI(kv)) continue;
+            } else if (pred_ui) |ui| {
+                const c = uses.items[ui].col.?;
+                if (pred_float) {
+                    const fv = c.atF64(row) orelse return error.ParquetOpenFailed;
+                    if (!ready.keepF(fv)) continue;
                 } else {
-                    const iv = vc.atI64(row) orelse continue;
-                    if (!predKeepI64(p, iv)) continue;
+                    const iv = c.atI64(row) orelse return error.ParquetOpenFailed;
+                    if (!ready.keepI(iv)) continue;
                 }
             }
         }
         const sts = try acc.touchInt(kv, query);
-        if (val) |vc| {
-            if (vc.kind == .f32 or vc.kind == .f64) {
-                const fv = vc.atF64(row) orelse continue;
-                applyPartial(sts, query, 1, fv, 0, true);
+        for (uses.items, 0..) |u, ui| {
+            const c = u.col orelse {
+                try commitGroupedNum(&sts[ui], u.kind, 1, 0, 0, 0, 0, false, false);
+                continue;
+            };
+            const is_float = c.kind == .f32 or c.kind == .f64;
+            if (is_float) {
+                const fv = c.atF64(row) orelse return error.ParquetOpenFailed;
+                try commitGroupedNum(&sts[ui], u.kind, 1, 0, fv, 0, fv, true, false);
             } else {
-                const iv = vc.atI64(row) orelse continue;
-                applyPartial(sts, query, 1, 0, iv, false);
+                const iv = c.atI64(row) orelse return error.ParquetOpenFailed;
+                try commitGroupedNum(&sts[ui], u.kind, 1, @as(i128, iv), 0, iv, 0, false, c.is_date);
             }
-        } else {
-            applyPartial(sts, query, 1, 0, 0, false);
         }
     }
     return true;
@@ -3519,10 +5891,12 @@ fn ingestGroupRows(acc: *GroupAcc, vec: Batch, query: sql.Query) !void {
     const col = vec.columns[gi];
     var row: usize = 0;
     while (row < vec.len) : (row += 1) {
+        try pollCancel();
         switch (col.data_type) {
             .int32, .int64 => {
                 if (acc.kind == .strs) return error.TypeMismatch;
                 acc.key_dt = col.data_type;
+                if (col.logical_date) acc.key_date = true;
                 if (col.isNull(row)) continue;
                 const key: i64 = if (col.data_type == .int32) col.i32s[row] else col.i64s[row];
                 const sts = try acc.touchInt(key, query);
@@ -3571,6 +5945,35 @@ fn findBatchCol(vec: Batch, name: []const u8) ?usize {
     return vec.columnIndex(tail);
 }
 
+fn groupedValueType(acc: *GroupAcc, agg_i: usize, kind: sql.AggKind) DataType {
+    if (kind == .count) return .int64;
+    if (kind == .avg) return .float64;
+    var is_str = false;
+    var is_uuid = false;
+    var is_decimal = false;
+    var is_float = false;
+    var wide = false;
+    const groups: []const []AggState = switch (acc.kind) {
+        .ints => acc.ints.values(),
+        .strs => acc.strs.values(),
+        .none => &.{},
+    };
+    for (groups) |sts| {
+        if (agg_i >= sts.len) continue;
+        const st = sts[agg_i];
+        is_str = is_str or st.is_str;
+        is_uuid = is_uuid or st.is_uuid;
+        is_decimal = is_decimal or st.is_decimal;
+        is_float = is_float or st.is_float;
+        wide = wide or !i128FitsI64(st.sum_w);
+    }
+    return switch (kind) {
+        .sum => if (is_float) .float64 else if (is_decimal or wide) .decimal128 else .int64,
+        .min, .max => if (is_str) .utf8 else if (is_uuid) .uuid else if (is_decimal) .decimal128 else if (is_float) .float64 else .int64,
+        .count, .avg => .int64,
+    };
+}
+
 fn finishGroups(allocator: std.mem.Allocator, acc: *GroupAcc, query: sql.Query) !Batch {
     const n: usize = switch (acc.kind) {
         .none => 0,
@@ -3590,7 +5993,11 @@ fn finishGroups(allocator: std.mem.Allocator, acc: *GroupAcc, query: sql.Query) 
             .window => {},
             .column => |c| {
                 const name = c.alias orelse c.name;
-                out_cols[col_i] = try finishKeyColumn(allocator, acc, name, n, int_keys, str_keys);
+                const field: ?usize = if (query.group_by.len > 1) blk: {
+                    for (query.group_by, 0..) |g, i| if (colSame(g, c.name)) break :blk i;
+                    return error.ColumnNotFound;
+                } else null;
+                out_cols[col_i] = try finishKeyColumn(allocator, acc, name, n, int_keys, str_keys, field);
                 col_i += 1;
             },
             .grouping => |g| {
@@ -3600,16 +6007,25 @@ fn finishGroups(allocator: std.mem.Allocator, acc: *GroupAcc, query: sql.Query) 
             .agg => |agg| {
                 const dummy: Column = .{
                     .name = agg.arg orelse "",
-                    .data_type = if (acc.sum_float) .float64 else .int64,
+                    .data_type = groupedValueType(acc, agg_i, agg.kind),
                     .len = 0,
                 };
-                const template: AggState = if (n == 0)
+                var template: AggState = if (n == 0)
                     .{ .kind = agg.kind, .is_float = acc.sum_float and (agg.kind == .sum or agg.kind == .avg or agg.kind == .min or agg.kind == .max) }
                 else switch (acc.kind) {
                     .ints => int_vals[0][agg_i],
                     .strs => str_vals[0][agg_i],
                     .none => .{ .kind = agg.kind },
                 };
+                switch (acc.kind) {
+                    .ints => for (int_vals) |sts| {
+                        if (agg_i < sts.len) widenIntegerSum(&template, sts[agg_i]);
+                    },
+                    .strs => for (str_vals) |sts| {
+                        if (agg_i < sts.len) widenIntegerSum(&template, sts[agg_i]);
+                    },
+                    .none => {},
+                }
                 var col = try finalizeAgg(allocator, template, dummy, try aggName(allocator, agg), n);
                 if (n > 0) {
                     switch (acc.kind) {
@@ -3628,6 +6044,33 @@ fn finishGroups(allocator: std.mem.Allocator, acc: *GroupAcc, query: sql.Query) 
     return .{ .columns = out_cols, .len = n };
 }
 
+fn groupFieldText(blob: []const u8, field: usize) !?[]const u8 {
+    var i: usize = 0;
+    var f: usize = 0;
+    while (f <= field) {
+        if (i >= blob.len) return error.ParquetOpenFailed;
+        const present = blob[i];
+        i += 1;
+        if (present == 0) {
+            if (f == field) return null;
+            f += 1;
+            continue;
+        }
+        if (i >= blob.len) return error.ParquetOpenFailed;
+        const tag = blob[i];
+        i += 1;
+        if (tag != @intFromEnum(DataType.utf8)) return error.ParquetOpenFailed;
+        if (i + 4 > blob.len) return error.ParquetOpenFailed;
+        const len: usize = std.mem.readInt(u32, blob[i..][0..4], .little);
+        i += 4;
+        if (i + len > blob.len) return error.ParquetOpenFailed;
+        if (f == field) return blob[i..][0..len];
+        i += len;
+        f += 1;
+    }
+    return error.ParquetOpenFailed;
+}
+
 fn finishKeyColumn(
     allocator: std.mem.Allocator,
     acc: *GroupAcc,
@@ -3635,8 +6078,14 @@ fn finishKeyColumn(
     n: usize,
     int_keys: []i64,
     str_keys: [][]const u8,
+    field: ?usize,
 ) !Column {
-    var col: Column = .{ .name = name, .data_type = acc.key_dt, .len = n };
+    var col: Column = .{
+        .name = name,
+        .data_type = acc.key_dt,
+        .len = n,
+        .logical_date = acc.key_date and (acc.key_dt == .int32 or acc.key_dt == .int64),
+    };
     switch (acc.key_dt) {
         .int32 => {
             col.i32s = try allocator.alloc(i32, n);
@@ -3646,7 +6095,32 @@ fn finishKeyColumn(
             col.i64s = try allocator.alloc(i64, n);
             @memcpy(col.i64s, int_keys);
         },
-        .utf8 => {
+        .utf8 => if (field) |fi| {
+            var nbytes: usize = 0;
+            var any_null = false;
+            for (str_keys) |k| {
+                const text = try groupFieldText(k, fi);
+                if (text) |s| nbytes += s.len else any_null = true;
+            }
+            const bytes = try allocator.alloc(u8, nbytes);
+            const offs = try allocator.alloc(u32, n + 1);
+            const valid = try allocator.alloc(u8, n);
+            var off: u32 = 0;
+            for (str_keys, 0..) |k, i| {
+                offs[i] = off;
+                const text = try groupFieldText(k, fi);
+                if (text) |s| {
+                    valid[i] = 1;
+                    if (s.len > 0) @memcpy(bytes[off..][0..s.len], s);
+                    off += @intCast(s.len);
+                } else {
+                    valid[i] = 0;
+                }
+            }
+            offs[n] = off;
+            col.utf8 = .{ .offsets = offs, .bytes = bytes };
+            if (any_null) col.valid = valid else allocator.free(valid);
+        } else {
             var nbytes: usize = 0;
             for (str_keys) |k| {
                 if (k.len > 0 and k[0] == 1) nbytes += k.len - 1;
@@ -3675,6 +6149,572 @@ fn finishKeyColumn(
         else => return error.UnsupportedType,
     }
     return col;
+}
+
+const ZoneHit = enum { all, none };
+
+fn flipZone(hit: ZoneHit) ZoneHit {
+    return if (hit == .all) .none else .all;
+}
+
+/// What a comparison says about every value inside `[min, max]`.
+/// `min_lit` is the order of the stored minimum against the literal, and that
+/// stored minimum is a lower bound. `max_lit` uses the stored maximum, an
+/// upper bound. `point` is true only when both bounds are exact and equal.
+fn zoneOrd(op: sql.CmpOp, min_lit: std.math.Order, max_lit: std.math.Order, point: bool) ?ZoneHit {
+    const min_gt = min_lit == .gt;
+    const min_ge = min_lit != .lt;
+    const max_lt = max_lit == .lt;
+    const max_le = max_lit != .gt;
+    const min_eq = min_lit == .eq;
+    return switch (op) {
+        .ge => if (min_ge) .all else if (max_lt) .none else null,
+        .gt => if (min_gt) .all else if (max_le) .none else null,
+        .le => if (max_le) .all else if (min_gt) .none else null,
+        .lt => if (max_lt) .all else if (min_ge) .none else null,
+        .eq => if (point and min_eq) .all else if (min_gt or max_lt) .none else null,
+        .ne => if (min_gt or max_lt) .all else if (point and min_eq) .none else null,
+    };
+}
+
+fn zoneBytes(pred: ScanPred, b: parquet.StatBounds) ?ZoneHit {
+    if (b.has_min_max == 0) return null;
+    const minb = b.minBytes();
+    const maxb = b.maxBytes();
+    const point = b.min_exact != 0 and b.max_exact != 0 and std.mem.eql(u8, minb, maxb);
+    const hit: ZoneHit = switch (pred.form) {
+        .cmp => blk: {
+            const lit = switch (pred.lit) {
+                .string => |s| s,
+                else => return null,
+            };
+            break :blk zoneOrd(pred.op, std.mem.order(u8, minb, lit), std.mem.order(u8, maxb, lit), point) orelse return null;
+        },
+        .between => blk: {
+            const lo = switch (pred.lo) {
+                .string => |s| s,
+                else => return null,
+            };
+            const hi = switch (pred.hi) {
+                .string => |s| s,
+                else => return null,
+            };
+            if (std.mem.order(u8, lo, hi) == .gt) break :blk ZoneHit.none;
+            const min_ge = std.mem.order(u8, minb, lo) != .lt;
+            const max_le = std.mem.order(u8, maxb, hi) != .gt;
+            if (min_ge and max_le) break :blk ZoneHit.all;
+            if (std.mem.order(u8, maxb, lo) == .lt or std.mem.order(u8, minb, hi) == .gt) break :blk ZoneHit.none;
+            return null;
+        },
+        .inset => blk: {
+            if (pred.negated) {
+                for (pred.values) |v| if (v == .null) return null;
+            }
+            var outside = true;
+            var point_hit = false;
+            for (pred.values) |v| switch (v) {
+                .null => {},
+                .string => |s| {
+                    if (std.mem.order(u8, s, minb) == .lt or std.mem.order(u8, s, maxb) == .gt) continue;
+                    outside = false;
+                    if (point and std.mem.eql(u8, s, minb)) point_hit = true;
+                },
+                else => return null,
+            };
+            if (point and point_hit) break :blk ZoneHit.all;
+            if (outside) break :blk ZoneHit.none;
+            return null;
+        },
+        .like => blk: {
+            if (!likeMatchesAll(pred.pattern, pred.escape)) return null;
+            break :blk ZoneHit.all;
+        },
+    };
+    return if (pred.negated) flipZone(hit) else hit;
+}
+
+fn zoneBoundI64(bytes: []const u8, phys: parquet.PhysicalType) ?i64 {
+    const wide = statI128(bytes, phys) orelse return null;
+    if (wide < std.math.minInt(i64) or wide > std.math.maxInt(i64)) return null;
+    return @intCast(wide);
+}
+
+fn zoneLitI64(lit: sql.Literal, phys: parquet.PhysicalType) ?i64 {
+    if (lit != .int) return null;
+    const n = lit.int;
+    if (phys == .int32 and (n < std.math.minInt(i32) or n > std.math.maxInt(i32))) return null;
+    return n;
+}
+
+fn zoneInts(pred: ScanPred, b: parquet.StatBounds, phys: parquet.PhysicalType) ?ZoneHit {
+    if (b.has_min_max == 0) return null;
+    const minv = zoneBoundI64(b.minBytes(), phys) orelse return null;
+    const maxv = zoneBoundI64(b.maxBytes(), phys) orelse return null;
+    const point = minv == maxv;
+    const hit: ZoneHit = switch (pred.form) {
+        .cmp => blk: {
+            const lit = zoneLitI64(pred.lit, phys) orelse return null;
+            break :blk zoneOrd(pred.op, std.math.order(minv, lit), std.math.order(maxv, lit), point) orelse return null;
+        },
+        .between => blk: {
+            const lo = zoneLitI64(pred.lo, phys) orelse return null;
+            const hi = zoneLitI64(pred.hi, phys) orelse return null;
+            if (lo > hi) break :blk ZoneHit.none;
+            if (minv >= lo and maxv <= hi) break :blk ZoneHit.all;
+            if (maxv < lo or minv > hi) break :blk ZoneHit.none;
+            return null;
+        },
+        .inset => blk: {
+            if (pred.negated) {
+                for (pred.values) |v| if (v == .null) return null;
+            }
+            var outside = true;
+            var point_hit = false;
+            for (pred.values) |v| {
+                if (v == .null) continue;
+                const n = zoneLitI64(v, phys) orelse return null;
+                if (n < minv or n > maxv) continue;
+                outside = false;
+                if (point and n == minv) point_hit = true;
+            }
+            if (point and point_hit) break :blk ZoneHit.all;
+            if (outside) break :blk ZoneHit.none;
+            return null;
+        },
+        .like => return null,
+    };
+    return if (pred.negated) flipZone(hit) else hit;
+}
+
+/// Rows of this group that survive the predicate, when min/max and the null
+/// count already decide it. Null means the pages still have to be read.
+fn zoneGroupRows(pred: ScanPred, b: parquet.StatBounds, phys: parquet.PhysicalType) ?u64 {
+    const hit: ZoneHit = switch (phys) {
+        .byte_array => zoneBytes(pred, b) orelse return null,
+        .int32, .int64 => zoneInts(pred, b, phys) orelse return null,
+        else => return null,
+    };
+    switch (hit) {
+        .none => return 0,
+        .all => {
+            if (b.has_null_count == 0 or b.num_values < 0 or b.null_count < 0) return null;
+            if (b.null_count > b.num_values) return null;
+            return @intCast(b.num_values - b.null_count);
+        },
+    }
+}
+
+fn addZoneCount(states: []AggState, query: sql.Query, n: u64) void {
+    var ai: usize = 0;
+    for (query.items) |item| {
+        if (item != .agg) continue;
+        states[ai].count += n;
+        if (n > 0) states[ai].inited = true;
+        ai += 1;
+    }
+}
+
+const ZoneCol = struct {
+    index: i32,
+    phys: parquet.PhysicalType,
+};
+
+/// COUNT whose predicate is settled by column statistics on every row group.
+/// A group that still needs its pages makes the whole call give up, with no
+/// counts published.
+fn globalCountFromZone(
+    allocator: std.mem.Allocator,
+    t: vfs.Transport,
+    path: []const u8,
+    query: sql.Query,
+    states: []AggState,
+    stats: ?*ScanStats,
+    wanted: ?[]const []const u8,
+    sample: *?Batch,
+) !bool {
+    if (!textCountFilter(query)) return false;
+    const pred = scanPred(query.where.?) orelse return false;
+    if (aws.isRemote(path)) {
+        var reader = try parquet.openLocation(allocator, t, path);
+        defer reader.close();
+        return finishZoneCount(allocator, reader, query, pred, states, stats, wanted, sample);
+    }
+    var lease = try parquet.leaseLocalMeta(t.io, path);
+    defer lease.release();
+    return finishZoneCount(allocator, lease.reader, query, pred, states, stats, wanted, sample);
+}
+
+fn finishZoneCount(
+    allocator: std.mem.Allocator,
+    reader: parquet.Reader,
+    query: sql.Query,
+    pred: ScanPred,
+    states: []AggState,
+    stats: ?*ScanStats,
+    wanted: ?[]const []const u8,
+    sample: *?Batch,
+) !bool {
+    const picked = try pickParquetColumns(allocator, reader, wanted);
+    defer allocator.free(picked);
+    const col = zoneFileCol(reader, picked, pred) orelse return false;
+    const nrg = reader.numRowGroups();
+    if (nrg <= 0) return false;
+    var total: u64 = 0;
+    var pruned: usize = 0;
+    var rg: i32 = 0;
+    while (rg < nrg) : (rg += 1) {
+        try checkCancel();
+        const b = reader.columnBounds(rg, col.index) catch return false;
+        const rows = zoneGroupRows(pred, b, col.phys) orelse return false;
+        if (rows == 0) pruned += 1 else total += rows;
+    }
+    if (sample.* == null) sample.* = try emptyFromPicked(allocator, reader, picked);
+    addZoneCount(states, query, total);
+    if (stats) |s| s.row_groups_pruned += pruned;
+    return true;
+}
+
+fn zoneFileCol(reader: parquet.Reader, picked: []const i32, pred: ScanPred) ?ZoneCol {
+    const pi = findPicked(reader, picked, pred.name) orelse return null;
+    const file_col = picked[pi];
+    if (reader.columnRepeats(file_col)) return null;
+    const meta = reader.column(file_col) orelse return null;
+    const lid: parquet.LogicalId = @enumFromInt(parquet.columnLogical(reader, file_col).id);
+    if (lid == .decimal or lid == .uuid) return null;
+    switch (meta.physical_type) {
+        .byte_array, .int32, .int64 => {},
+        else => return null,
+    }
+    return .{ .index = file_col, .phys = meta.physical_type };
+}
+
+/// True when this row group was answered from statistics.
+fn takeZoneGroup(job: *GSlice, reader: parquet.Reader, picked: []const i32, rg: i32) bool {
+    if (!textCountFilter(job.query)) return false;
+    const pred = scanPred(job.query.where.?) orelse return false;
+    const col = zoneFileCol(reader, picked, pred) orelse return false;
+    const b = reader.columnBounds(rg, col.index) catch return false;
+    const rows = zoneGroupRows(pred, b, col.phys) orelse return false;
+    addZoneCount(job.states, job.query, rows);
+    if (rows == 0) {
+        if (job.stats) |s| _ = @atomicRmw(usize, &s.row_groups_pruned, .Add, 1, .monotonic);
+    } else job.any = true;
+    return true;
+}
+
+/// Unfiltered COUNT/MIN/MAX of text, taken from exact Parquet statistics.
+/// A row group whose bound is missing or truncated falls back to a scan.
+fn globalByteAggFromStats(
+    allocator: std.mem.Allocator,
+    t: vfs.Transport,
+    path: []const u8,
+    query: sql.Query,
+    states: []AggState,
+    wanted: ?[]const []const u8,
+) !bool {
+    if (query.where != null or aggIsDistinct(query)) return false;
+    var reader = try parquet.openLocation(allocator, t, path);
+    defer reader.close();
+    const picked = try pickParquetColumns(allocator, reader, wanted);
+    defer allocator.free(picked);
+    const nrg = reader.numRowGroups();
+    if (nrg <= 0) return false;
+
+    const Use = struct { state: usize, kind: sql.AggKind, col: i32 };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var uses: std.ArrayList(Use) = .empty;
+    var si: usize = 0;
+    var text = false;
+    for (query.items) |item| {
+        if (item != .agg) continue;
+        const agg = item.agg;
+        if (agg.kind != .count and agg.kind != .min and agg.kind != .max) return false;
+        if (agg.arg) |arg| {
+            const pi = findPicked(reader, picked, arg) orelse return false;
+            const file_col = picked[pi];
+            const meta = reader.column(file_col) orelse return false;
+            if (meta.physical_type != .byte_array) return false;
+            const lid: parquet.LogicalId = @enumFromInt(parquet.columnLogical(reader, file_col).id);
+            if (lid == .decimal or lid == .uuid) return false;
+            text = true;
+            try uses.append(aa, .{ .state = si, .kind = agg.kind, .col = file_col });
+        } else if (agg.kind == .count) {
+            try uses.append(aa, .{ .state = si, .kind = .count, .col = -1 });
+        } else return false;
+        si += 1;
+    }
+    if (!text or uses.items.len != states.len) return false;
+
+    const best = try aa.alloc([]const u8, states.len);
+    const have = try aa.alloc(bool, states.len);
+    @memset(have, false);
+    const nonnull = try aa.alloc(u64, states.len);
+    @memset(nonnull, 0);
+    var rows: u64 = 0;
+    var anchor: i32 = -1;
+    for (uses.items) |u| if (u.col >= 0) {
+        anchor = u.col;
+        break;
+    };
+    if (anchor < 0) return false;
+
+    var rg: i32 = 0;
+    while (rg < nrg) : (rg += 1) {
+        try checkCancel();
+        const base = reader.columnBounds(rg, anchor) catch return false;
+        if (base.num_values < 0) return false;
+        rows += @intCast(base.num_values);
+        for (uses.items) |u| {
+            if (u.col < 0) continue;
+            const b = if (u.col == anchor) base else reader.columnBounds(rg, u.col) catch return false;
+            if (b.num_values < 0) return false;
+            const values: u64 = @intCast(b.num_values);
+            if (u.kind == .count) {
+                if (b.has_null_count == 0) return false;
+                if (b.null_count < 0 or @as(u64, @intCast(b.null_count)) > values) return false;
+                nonnull[u.state] += values - @as(u64, @intCast(b.null_count));
+                continue;
+            }
+            const all_null = b.has_null_count != 0 and b.null_count == b.num_values;
+            if (all_null or values == 0) continue;
+            if (b.has_min_max == 0 or b.min_exact == 0 or b.max_exact == 0) return false;
+            const bound = if (u.kind == .min) b.minBytes() else b.maxBytes();
+            const worse = !have[u.state] or switch (u.kind) {
+                .min => std.mem.order(u8, bound, best[u.state]) == .lt,
+                .max => std.mem.order(u8, bound, best[u.state]) == .gt,
+                .count, .sum, .avg => false,
+            };
+            if (worse) {
+                best[u.state] = try aa.dupe(u8, bound);
+                have[u.state] = true;
+            }
+        }
+    }
+
+    for (uses.items) |u| {
+        switch (u.kind) {
+            .count => states[u.state].count += if (u.col < 0) rows else nonnull[u.state],
+            .min => if (have[u.state]) {
+                states[u.state].min_s = try allocator.dupe(u8, best[u.state]);
+                states[u.state].is_str = true;
+                states[u.state].inited = true;
+            },
+            .max => if (have[u.state]) {
+                states[u.state].max_s = try allocator.dupe(u8, best[u.state]);
+                states[u.state].is_str = true;
+                states[u.state].inited = true;
+            },
+            .sum, .avg => return false,
+        }
+    }
+    return true;
+}
+
+fn statI128(bytes: []const u8, phys: parquet.PhysicalType) ?i128 {
+    return switch (phys) {
+        .int32 => if (bytes.len < 4) null else std.mem.readInt(i32, bytes[0..4], .little),
+        .int64 => if (bytes.len < 8) null else std.mem.readInt(i64, bytes[0..8], .little),
+        else => null,
+    };
+}
+
+fn statF64(bytes: []const u8, phys: parquet.PhysicalType) ?f64 {
+    return switch (phys) {
+        .float => blk: {
+            if (bytes.len < 4) break :blk null;
+            const f: f32 = @bitCast(std.mem.readInt(u32, bytes[0..4], .little));
+            break :blk f;
+        },
+        .double => if (bytes.len < 8) null else @bitCast(std.mem.readInt(u64, bytes[0..8], .little)),
+        else => null,
+    };
+}
+
+/// Unfiltered COUNT/MIN/MAX of a fixed-width number, taken from exact
+/// Parquet statistics. A missing or truncated bound falls back to a scan.
+fn globalNumAggFromStats(
+    allocator: std.mem.Allocator,
+    t: vfs.Transport,
+    path: []const u8,
+    query: sql.Query,
+    states: []AggState,
+    wanted: ?[]const []const u8,
+) !bool {
+    _ = wanted;
+    if (query.where != null or aggIsDistinct(query)) return false;
+    var reader = try parquet.openLocation(allocator, t, path);
+    defer reader.close();
+    const nrg = reader.numRowGroups();
+    if (nrg <= 0) return false;
+
+    const Use = struct {
+        state: usize,
+        kind: sql.AggKind,
+        col: i32,
+        phys: parquet.PhysicalType = .boolean,
+        is_float: bool = false,
+        is_decimal: bool = false,
+        is_date: bool = false,
+        scale: i32 = 0,
+        prec: i32 = 0,
+    };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var uses: std.ArrayList(Use) = .empty;
+    var si: usize = 0;
+    var numeric = false;
+    for (query.items) |item| {
+        if (item != .agg) continue;
+        const agg = item.agg;
+        if (agg.kind != .count and agg.kind != .min and agg.kind != .max) return false;
+        if (agg.arg) |arg| {
+            const file_col = findFileCol(reader, arg) orelse return false;
+            const meta = reader.column(file_col) orelse return false;
+            const logical = parquet.columnLogical(reader, file_col);
+            const lid: parquet.LogicalId = @enumFromInt(logical.id);
+            if (lid == .timestamp or lid == .uuid) return false;
+            const dec = lid == .decimal;
+            const is_date = lid == .date;
+            switch (meta.physical_type) {
+                .int32, .int64 => {},
+                .float, .double => if (dec or is_date) return false,
+                else => return false,
+            }
+            if (dec and logical.scale < 0) return false;
+            numeric = true;
+            try uses.append(aa, .{
+                .state = si,
+                .kind = agg.kind,
+                .col = file_col,
+                .phys = meta.physical_type,
+                .is_float = meta.physical_type == .float or meta.physical_type == .double,
+                .is_decimal = dec,
+                .is_date = is_date,
+                .scale = if (dec) logical.scale else 0,
+                .prec = if (dec) logical.precision else 0,
+            });
+        } else if (agg.kind == .count) {
+            try uses.append(aa, .{ .state = si, .kind = .count, .col = -1 });
+        } else return false;
+        si += 1;
+    }
+    if (!numeric or uses.items.len != states.len) return false;
+
+    const Acc = struct {
+        have: bool = false,
+        count: u64 = 0,
+        min_i: i64 = 0,
+        max_i: i64 = 0,
+        min_d: i128 = 0,
+        max_d: i128 = 0,
+        min_f: f64 = 0,
+        max_f: f64 = 0,
+    };
+    const acc = try aa.alloc(Acc, states.len);
+    @memset(acc, .{});
+    var rows: u64 = 0;
+    var anchor: i32 = -1;
+    for (uses.items) |u| if (u.col >= 0) {
+        anchor = u.col;
+        break;
+    };
+    if (anchor < 0) return false;
+
+    var rg: i32 = 0;
+    while (rg < nrg) : (rg += 1) {
+        try checkCancel();
+        const base = reader.columnBounds(rg, anchor) catch return false;
+        if (base.num_values < 0) return false;
+        rows += @intCast(base.num_values);
+        for (uses.items) |u| {
+            if (u.col < 0) continue;
+            const b = if (u.col == anchor) base else reader.columnBounds(rg, u.col) catch return false;
+            if (b.num_values < 0) return false;
+            const values: u64 = @intCast(b.num_values);
+            if (u.kind == .count) {
+                if (b.has_null_count == 0) return false;
+                if (b.null_count < 0 or @as(u64, @intCast(b.null_count)) > values) return false;
+                acc[u.state].count += values - @as(u64, @intCast(b.null_count));
+                continue;
+            }
+            const all_null = b.has_null_count != 0 and b.null_count == b.num_values;
+            if (all_null or values == 0) continue;
+            if (b.has_min_max == 0 or b.min_exact == 0 or b.max_exact == 0) return false;
+            const a = &acc[u.state];
+            if (u.is_float) {
+                const lo = statF64(b.minBytes(), u.phys) orelse return false;
+                const hi = statF64(b.maxBytes(), u.phys) orelse return false;
+                if (!std.math.isFinite(lo) or !std.math.isFinite(hi)) return false;
+                const bound = if (u.kind == .min) lo else hi;
+                const worse = !a.have or (u.kind == .min and bound < a.min_f) or (u.kind == .max and bound > a.max_f);
+                if (worse) {
+                    if (u.kind == .min) a.min_f = bound else a.max_f = bound;
+                    a.have = true;
+                }
+            } else if (u.is_decimal) {
+                const lo = statI128(b.minBytes(), u.phys) orelse return false;
+                const hi = statI128(b.maxBytes(), u.phys) orelse return false;
+                const bound = if (u.kind == .min) lo else hi;
+                const worse = !a.have or (u.kind == .min and bound < a.min_d) or (u.kind == .max and bound > a.max_d);
+                if (worse) {
+                    if (u.kind == .min) a.min_d = bound else a.max_d = bound;
+                    a.have = true;
+                }
+            } else {
+                const lo = statI128(b.minBytes(), u.phys) orelse return false;
+                const hi = statI128(b.maxBytes(), u.phys) orelse return false;
+                if (lo < std.math.minInt(i64) or hi > std.math.maxInt(i64)) return false;
+                const bound: i64 = @intCast(if (u.kind == .min) lo else hi);
+                const worse = !a.have or (u.kind == .min and bound < a.min_i) or (u.kind == .max and bound > a.max_i);
+                if (worse) {
+                    if (u.kind == .min) a.min_i = bound else a.max_i = bound;
+                    a.have = true;
+                }
+            }
+        }
+    }
+
+    for (uses.items) |u| {
+        const a = acc[u.state];
+        switch (u.kind) {
+            .count => states[u.state].count += if (u.col < 0) rows else a.count,
+            .min => if (a.have) {
+                states[u.state].inited = true;
+                if (u.is_decimal) {
+                    states[u.state].is_decimal = true;
+                    states[u.state].decimal_scale = u.scale;
+                    states[u.state].decimal_precision = u.prec;
+                    states[u.state].min_d = a.min_d;
+                } else if (u.is_float) {
+                    states[u.state].is_float = true;
+                    states[u.state].min_f = a.min_f;
+                } else {
+                    if (u.is_date) states[u.state].is_date = true;
+                    states[u.state].min_i = a.min_i;
+                }
+            },
+            .max => if (a.have) {
+                states[u.state].inited = true;
+                if (u.is_decimal) {
+                    states[u.state].is_decimal = true;
+                    states[u.state].decimal_scale = u.scale;
+                    states[u.state].decimal_precision = u.prec;
+                    states[u.state].max_d = a.max_d;
+                } else if (u.is_float) {
+                    states[u.state].is_float = true;
+                    states[u.state].max_f = a.max_f;
+                } else {
+                    if (u.is_date) states[u.state].is_date = true;
+                    states[u.state].max_i = a.max_i;
+                }
+            },
+            .sum, .avg => return false,
+        }
+    }
+    return true;
 }
 
 fn executeGlobalAgg(
@@ -3735,6 +6775,7 @@ fn executeGlobalAgg(
                     if (sample == null) sample = try emptyFromBatch(allocator, vec);
                     var row: usize = 0;
                     while (row < vec.len) : (row += 1) {
+                        try pollCancel();
                         try feedRow(states, vec, query, row, allocator);
                         any = true;
                     }
@@ -3742,6 +6783,20 @@ fn executeGlobalAgg(
                 }
             },
             .parquet => {
+                if (try globalCountFromZone(allocator, t, file.path, query, states, stats, wanted, &sample) or
+                    try globalByteAggFromStats(allocator, t, file.path, query, states, wanted) or
+                    try globalNumAggFromStats(allocator, t, file.path, query, states, wanted))
+                {
+                    any = true;
+                    if (sample == null) {
+                        var reader = try parquet.openLocation(allocator, t, file.path);
+                        defer reader.close();
+                        const picked = try pickParquetColumns(allocator, reader, wanted);
+                        defer allocator.free(picked);
+                        sample = try emptyFromPicked(allocator, reader, picked);
+                    }
+                    continue;
+                }
                 if (try parallelParquetGlobal(allocator, t, file, query, states, &any, &sample, stats, wanted, vec_size))
                     continue;
                 var reader = try parquet.openLocation(allocator, t, file.path);
@@ -3761,7 +6816,7 @@ fn executeGlobalAgg(
                     any = any or n > 0;
                     continue;
                 }
-                var rg_filter: RgFilter = .{ .preserve_dict = true };
+                var rg_filter: RgFilter = .{};
                 defer rg_filter.deinit();
                 var br = try beginParquetBatch(reader, picked, vec_size, query.where, stats, &rg_filter);
                 defer br.close();
@@ -3786,6 +6841,7 @@ fn executeGlobalAgg(
                     if (sample == null) sample = try emptyFromBatch(allocator, vec);
                     var row: usize = 0;
                     while (row < vec.len) : (row += 1) {
+                        try pollCancel();
                         try feedRow(states, vec, query, row, allocator);
                         any = true;
                     }
@@ -3827,6 +6883,7 @@ fn colMetas(allocator: std.mem.Allocator, b: Batch) ![]spill.ColMeta {
             .data_type = col.data_type,
             .decimal_precision = col.decimal_precision,
             .decimal_scale = col.decimal_scale,
+            .logical_date = col.logical_date,
         };
     }
     return metas;
@@ -3841,6 +6898,7 @@ fn emptyFromBatch(allocator: std.mem.Allocator, b: Batch) !Batch {
             .len = 0,
             .decimal_precision = src.decimal_precision,
             .decimal_scale = src.decimal_scale,
+            .logical_date = src.logical_date,
         };
         if (src.data_type == .utf8) {
             columns[i].utf8.offsets = try allocator.alloc(u32, 1);
@@ -3868,6 +6926,7 @@ fn batchFromMeta(allocator: std.mem.Allocator, cols: []const spill.ColMeta) !Bat
             .len = 1,
             .decimal_precision = m.decimal_precision,
             .decimal_scale = m.decimal_scale,
+            .logical_date = m.logical_date,
         };
         switch (m.data_type) {
             .boolean => col.bools = try allocator.alloc(u8, 1),
@@ -3981,10 +7040,11 @@ fn aggregateFromCursor(allocator: std.mem.Allocator, cur: *spill.Cursor, query: 
             .agg => |agg| {
                 const src = try aggColumn(snap, agg);
                 const name = try aggName(allocator, agg);
-                const template = if (n_groups == 0)
+                var template = if (n_groups == 0)
                     AggState{ .kind = agg.kind }
                 else
                     groups.values()[0].states[agg_i];
+                if (n_groups > 0) for (groups.values()) |g| widenIntegerSum(&template, g.states[agg_i]);
                 var col = try finalizeAgg(allocator, template, src, name, n_groups);
                 if (n_groups > 0) {
                     for (groups.values(), 0..) |g, gi| {
@@ -4377,6 +7437,7 @@ const RgCtx = struct {
 const RgSlice = struct {
     lo: i32,
     hi: i32,
+    ids: []const i32 = &.{},
     where: ?*const sql.BoolExpr,
     stats: ?*ScanStats,
     seen: []u8,
@@ -4407,6 +7468,7 @@ fn beginParquetBatch(
     stats: ?*ScanStats,
     filter: *RgFilter,
 ) !parquet.BatchReader {
+    const preserve = filter.preserve_dict;
     if (where) |expr| {
         const n: usize = @intCast(@max(reader.numRowGroups(), 0));
         const seen = try reader.allocator.alloc(u8, n);
@@ -4414,6 +7476,7 @@ fn beginParquetBatch(
         filter.* = .{
             .allocator = reader.allocator,
             .seen = seen,
+            .preserve_dict = preserve,
             .ctx = .{ .where = expr, .stats = stats, .seen = seen },
         };
         filter.hook = .{ .keep = keepRowGroup, .user = &filter.ctx };
@@ -4424,7 +7487,16 @@ fn beginParquetBatch(
 
 fn keepRowGroupSlice(reader: ?*anyopaque, rg: i32, user: ?*anyopaque) callconv(.c) c_int {
     const ctx: *RgSlice = @ptrCast(@alignCast(user orelse return 1));
-    if (rg < ctx.lo or rg >= ctx.hi) return 0;
+    if (ctx.ids.len > 0) {
+        var hit = false;
+        for (ctx.ids) |id| {
+            if (id == rg) {
+                hit = true;
+                break;
+            }
+        }
+        if (!hit) return 0;
+    } else if (rg < ctx.lo or rg >= ctx.hi) return 0;
     const expr = ctx.where orelse return 1;
     const handle = reader orelse return 1;
     const keep = rgMayMatch(handle, rg, expr);
@@ -4466,6 +7538,7 @@ fn rgMayMatch(handle: *anyopaque, rg: i32, expr: *const sql.BoolExpr) bool {
         .@"or" => |b| rgMayMatch(handle, rg, b.left) or rgMayMatch(handle, rg, b.right),
         .cmp => |cmp| rgCmpMayMatch(handle, rg, cmp),
         .between => |b| rgBetweenMayMatch(handle, rg, b),
+        .in_list => |p| rgInMayMatch(handle, rg, p),
         .isnull => |n| rgNullMayMatch(handle, rg, n),
         else => true,
     };
@@ -4515,6 +7588,20 @@ fn rgBetweenMayMatch(handle: *anyopaque, rg: i32, between: sql.Between) bool {
         .agg => return true,
     };
     return rgColLit(handle, rg, name, .ge, between.lo) and rgColLit(handle, rg, name, .le, between.hi);
+}
+
+fn rgInMayMatch(handle: *anyopaque, rg: i32, in_list: sql.InList) bool {
+    if (in_list.negated) return true;
+    const name = switch (in_list.left) {
+        .column => |n| n,
+        .agg => return true,
+    };
+    if (in_list.values.len == 0) return false;
+    for (in_list.values) |lit| {
+        if (lit == .null) continue;
+        if (rgColLit(handle, rg, name, .eq, lit)) return true;
+    }
+    return false;
 }
 
 fn rgNullMayMatch(handle: *anyopaque, rg: i32, isnull: sql.IsNull) bool {
@@ -4752,6 +7839,67 @@ fn scanNativeAll(
     return scanNativeStream(allocator, t, file, wanted, where, &offset, &limit);
 }
 
+fn expandDictDecimal(
+    allocator: std.mem.Allocator,
+    meta: parquet.Column,
+    logical: parquet.LogicalC,
+    name: []const u8,
+    dict: parquet.RowBatch.DictCol,
+) !Column {
+    if (logical.precision > 38 or logical.precision <= 0) return error.UnsupportedType;
+    const n = dict.indices.len;
+    const out = try allocator.alloc(i128, n);
+    switch (meta.physical_type) {
+        .int32 => {
+            const src = try loadDictFixed(i32, dict, allocator);
+            defer allocator.free(src);
+            for (dict.indices, out) |ix, *slot| {
+                if (ix >= src.len) return error.ParquetOpenFailed;
+                slot.* = src[ix];
+            }
+        },
+        .int64 => {
+            const src = try loadDictFixed(i64, dict, allocator);
+            defer allocator.free(src);
+            for (dict.indices, out) |ix, *slot| {
+                if (ix >= src.len) return error.ParquetOpenFailed;
+                slot.* = src[ix];
+            }
+        },
+        .fixed_len_byte_array => {
+            const w: usize = @intCast(logical.type_length);
+            if (w == 0 or w > 16 or dict.offsets != null) return error.UnsupportedType;
+            const count: usize = @intCast(dict.dict_count);
+            for (dict.indices, out) |ix, *slot| {
+                if (ix >= count) return error.ParquetOpenFailed;
+                slot.* = decimalFromBe((dict.dict_ptr + ix * w)[0..w]);
+            }
+        },
+        .byte_array => {
+            const offs = dict.offsets orelse return error.ParquetOpenFailed;
+            const count: usize = @intCast(dict.dict_count);
+            for (dict.indices, out) |ix, *slot| {
+                if (ix >= count) return error.ParquetOpenFailed;
+                const at: usize = offs[ix];
+                const len = std.mem.readInt(u32, dict.dict_ptr[at..][0..4], .little);
+                const bytes = if (len == 0) &[_]u8{} else dict.dict_ptr[at + 4 ..][0..len];
+                slot.* = decimalFromBe(bytes);
+            }
+        },
+        else => return error.UnsupportedType,
+    }
+    var col: Column = .{
+        .name = name,
+        .data_type = .decimal128,
+        .len = n,
+        .i128s = out,
+        .decimal_precision = logical.precision,
+        .decimal_scale = logical.scale,
+    };
+    col.valid = try copyArrowValid(allocator, dict.nulls, n);
+    return col;
+}
+
 fn expandDictColumn(
     allocator: std.mem.Allocator,
     reader: parquet.Reader,
@@ -4762,8 +7910,9 @@ fn expandDictColumn(
     const meta = reader.column(file_col) orelse return error.ParquetOpenFailed;
     const logical = parquet.columnLogical(reader, file_col);
     const lid: parquet.LogicalId = @enumFromInt(logical.id);
-    if (lid == .decimal or lid == .timestamp or lid == .uuid) return error.UnsupportedType;
+    if (lid == .timestamp or lid == .uuid) return error.UnsupportedType;
     const n = dict.indices.len;
+    if (lid == .decimal) return expandDictDecimal(allocator, meta, logical, name, dict);
     switch (meta.physical_type) {
         .int32 => {
             const src = try loadDictFixed(i32, dict, allocator);
@@ -4773,7 +7922,7 @@ fn expandDictColumn(
                 if (ix >= src.len) return error.ParquetOpenFailed;
                 slot.* = src[ix];
             }
-            var col: Column = .{ .name = name, .data_type = .int32, .len = n, .i32s = out };
+            var col: Column = .{ .name = name, .data_type = .int32, .len = n, .i32s = out, .logical_date = lid == .date };
             col.valid = try copyArrowValid(allocator, dict.nulls, n);
             return col;
         },
@@ -4785,7 +7934,7 @@ fn expandDictColumn(
                 if (ix >= src.len) return error.ParquetOpenFailed;
                 slot.* = src[ix];
             }
-            var col: Column = .{ .name = name, .data_type = .int64, .len = n, .i64s = out };
+            var col: Column = .{ .name = name, .data_type = .int64, .len = n, .i64s = out, .logical_date = lid == .date };
             col.valid = try copyArrowValid(allocator, dict.nulls, n);
             return col;
         },
@@ -5017,12 +8166,18 @@ fn addScanNamesFromBool(names: *std.ArrayList([]const u8), allocator: std.mem.Al
         .cmp_query => |p| try addScanNamesFromValue(names, allocator, p.left),
         .between => |p| try addScanNamesFromLeft(names, allocator, p.left),
         .exists => {},
+        .@"not" => |inner| try addScanNamesFromBool(names, allocator, inner),
         .@"and", .@"or" => |b| {
             try addScanNamesFromBool(names, allocator, b.left);
             try addScanNamesFromBool(names, allocator, b.right);
         },
     }
 }
+
+const ScanChunk = struct {
+    rg: i32,
+    batch: Batch,
+};
 
 const PScan = struct {
     path: []const u8,
@@ -5035,7 +8190,9 @@ const PScan = struct {
     row_len: i64 = 0,
     stats: ?*ScanStats,
     cancel: ?*CancelState,
+    queue: ?*RgQueue = null,
     batch: Batch = .{ .columns = &.{}, .len = 0 },
+    chunks: []ScanChunk = &.{},
     err: ?anyerror = null,
 };
 
@@ -5080,30 +8237,80 @@ fn pScanJobInner(job: *PScan) !void {
     defer reader.close();
     const picked = try pickParquetColumns(heap, reader, job.wanted);
     defer heap.free(picked);
-    const ranged = job.row_len > 0;
-    const nrg: usize = if (ranged) 0 else @intCast(@max(reader.numRowGroups(), 0));
-    var seen: []u8 = &.{};
-    if (!ranged and job.where != null) seen = try heap.alloc(u8, nrg);
-    defer if (seen.len > 0) heap.free(seen);
-    if (seen.len > 0) @memset(seen, 0);
-    var slice = RgSlice{
-        .lo = job.lo,
-        .hi = job.hi,
-        .where = job.where,
-        .stats = job.stats,
-        .seen = seen,
-    };
-    var hook = parquet.RgHook{ .keep = keepRowGroupSlice, .user = &slice };
-    var br = try reader.openBatchFilteredEx(picked, job.vec_size, if (ranged) null else &hook, false);
-    if (ranged) try br.setRowRange(job.row_off, job.row_len);
-    defer br.close();
-
     var parts: std.ArrayList(Batch) = .empty;
     var handed = false;
     defer if (!handed) {
         for (parts.items) |p| freeBatch(heap, p);
         parts.deinit(heap);
     };
+    if (job.queue) |q| {
+        var chunks: std.ArrayList(ScanChunk) = .empty;
+        errdefer {
+            for (chunks.items) |c| freeBatch(heap, c.batch);
+            chunks.deinit(heap);
+        }
+        while (true) {
+            const i = @atomicRmw(usize, &q.next, .Add, 1, .acq_rel);
+            if (i >= @as(usize, @intCast(q.nrg))) break;
+            const rg: i32 = @intCast(i);
+            var one: std.ArrayList(Batch) = .empty;
+            var kept = false;
+            defer if (!kept) {
+                for (one.items) |p| freeBatch(heap, p);
+                one.deinit(heap);
+            };
+            try readScanSpan(job, reader, picked, rg, rg + 1, 0, 0, &.{}, &one);
+            if (one.items.len == 0) {
+                kept = true;
+                one.deinit(heap);
+                continue;
+            }
+            const batch = if (one.items.len == 1) one.items[0] else blk: {
+                const merged = try concatBatches(heap, one.items);
+                for (one.items) |p| freeBatch(heap, p);
+                break :blk merged;
+            };
+            kept = true;
+            one.deinit(heap);
+            try chunks.append(heap, .{ .rg = rg, .batch = batch });
+        }
+        job.chunks = try chunks.toOwnedSlice(heap);
+        handed = true;
+        return;
+    }
+    try readScanSpan(job, reader, picked, job.lo, job.hi, job.row_off, job.row_len, &.{}, &parts);
+    if (parts.items.len == 0) {
+        job.batch = try emptyFromPicked(heap, reader, picked);
+    } else if (parts.items.len == 1) {
+        job.batch = parts.items[0];
+    } else {
+        job.batch = try concatBatches(heap, parts.items);
+        for (parts.items) |p| freeBatch(heap, p);
+    }
+    handed = true;
+    parts.deinit(heap);
+}
+
+fn readScanSpan(job: *PScan, reader: parquet.Reader, picked: []const i32, lo: i32, hi: i32, row_off: i64, row_len: i64, ids: []const i32, parts: *std.ArrayList(Batch)) !void {
+    const heap = std.heap.smp_allocator;
+    const ranged = row_len > 0 and ids.len == 0;
+    const nrg: usize = if (ranged) 0 else @intCast(@max(reader.numRowGroups(), 0));
+    var seen: []u8 = &.{};
+    if (!ranged and job.where != null) seen = try heap.alloc(u8, nrg);
+    defer if (seen.len > 0) heap.free(seen);
+    if (seen.len > 0) @memset(seen, 0);
+    var slice = RgSlice{
+        .lo = lo,
+        .hi = hi,
+        .ids = ids,
+        .where = job.where,
+        .stats = job.stats,
+        .seen = seen,
+    };
+    var hook = parquet.RgHook{ .keep = keepRowGroupSlice, .user = &slice };
+    var br = try reader.openBatchFilteredThread(picked, job.vec_size, if (ranged) null else &hook, false, true, false);
+    if (ranged) try br.setRowRange(row_off, row_len);
+    defer br.close();
     while (try br.next()) |rb_val| {
         try checkCancel();
         var rb = rb_val;
@@ -5121,16 +8328,6 @@ fn pScanJobInner(job: *PScan) !void {
         }
         try parts.append(heap, vec);
     }
-    if (parts.items.len == 0) {
-        job.batch = try emptyFromPicked(heap, reader, picked);
-    } else if (parts.items.len == 1) {
-        job.batch = parts.items[0];
-    } else {
-        job.batch = try concatBatches(heap, parts.items);
-        for (parts.items) |p| freeBatch(heap, p);
-    }
-    handed = true;
-    parts.deinit(heap);
 }
 
 fn parallelParquetScan(
@@ -5161,6 +8358,7 @@ fn parallelParquetScan(
     };
 
     const n: usize = if (plan.by_row) width else @min(width, @as(usize, @intCast(plan.nrg)));
+    var queue = RgQueue{ .nrg = plan.nrg };
     const jobs = try allocator.alloc(PScan, n);
     defer allocator.free(jobs);
     const heap = std.heap.smp_allocator;
@@ -5190,20 +8388,17 @@ fn parallelParquetScan(
             off += span;
         }
     } else {
-        const base: i32 = @intCast(@divFloor(plan.nrg, @as(i32, @intCast(n))));
-        const extra: i32 = @intCast(@mod(plan.nrg, @as(i32, @intCast(n))));
-        for (jobs, 0..) |*job, i| {
-            const span = base + if (i < @as(usize, @intCast(extra))) @as(i32, 1) else 0;
-            const lo: i32 = @as(i32, @intCast(i)) * base + @min(@as(i32, @intCast(i)), extra);
+        for (jobs) |*job| {
             job.* = .{
                 .path = file.path,
                 .wanted = wanted,
                 .where = where,
                 .vec_size = vec_size,
-                .lo = lo,
-                .hi = lo + span,
+                .lo = 0,
+                .hi = 0,
                 .stats = stats,
                 .cancel = bound_cancel,
+                .queue = &queue,
             };
         }
     }
@@ -5223,6 +8418,32 @@ fn parallelParquetScan(
     };
     joined = true;
     for (jobs) |job| if (job.err) |e| return e;
+
+    if (jobs.len > 0 and jobs[0].queue != null) {
+        var chunks: std.ArrayList(ScanChunk) = .empty;
+        defer {
+            for (chunks.items) |c| freeBatch(heap, c.batch);
+            chunks.deinit(allocator);
+        }
+        for (jobs) |*job| {
+            for (job.chunks) |c| try chunks.append(allocator, c);
+            if (job.chunks.len > 0) heap.free(job.chunks);
+            job.chunks = &.{};
+        }
+        std.mem.sort(ScanChunk, chunks.items, {}, struct {
+            fn less(_: void, a: ScanChunk, b: ScanChunk) bool {
+                return a.rg < b.rg;
+            }
+        }.less);
+        var ordered: std.ArrayList(Batch) = .empty;
+        defer ordered.deinit(allocator);
+        for (chunks.items) |c| {
+            if (c.batch.len == 0) continue;
+            try ordered.append(allocator, c.batch);
+        }
+        if (ordered.items.len == 0) return null;
+        return try concatBatches(allocator, ordered.items);
+    }
 
     var parts: std.ArrayList(Batch) = .empty;
     defer parts.deinit(allocator);
@@ -5609,6 +8830,7 @@ fn fillColumnFromPtr(
         },
         .len = n_rows,
     };
+    if (lid == .date and (meta.physical_type == .int32 or meta.physical_type == .int64)) col.logical_date = true;
     if (n_rows == 0) {
         if (col.data_type == .utf8) {
             col.utf8.offsets = try allocator.alloc(u32, 1);
@@ -5684,12 +8906,54 @@ fn decimalFromBe(bytes: []const u8) i128 {
     return std.mem.readInt(i128, &buf, .big);
 }
 
-fn filterExpr(allocator: std.mem.Allocator, input: Batch, expr: *const sql.BoolExpr, query: ?sql.Query) !Batch {
+fn filterScan(allocator: std.mem.Allocator, input: Batch, expr: *const sql.BoolExpr) !?Batch {
+    const pred = scanPred(expr) orelse return null;
+    const idx = input.lookup(pred.name) catch return null;
+    const col = input.columns[idx];
+    const as_float = switch (col.data_type) {
+        .float32, .float64 => true,
+        .int32, .int64 => false,
+        else => return null,
+    };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const ready = try prepareScan(pred, as_float, col.data_type == .int64, col.logical_date, arena.allocator()) orelse return null;
     const keep = try allocator.alloc(bool, input.len);
     defer allocator.free(keep);
     var n_keep: usize = 0;
     var row: usize = 0;
     while (row < input.len) : (row += 1) {
+        if ((row & 16383) == 0) try checkCancel();
+        if (col.isNull(row)) {
+            keep[row] = false;
+            continue;
+        }
+        const ok = switch (col.data_type) {
+            .float64 => ready.keepF(col.f64s[row]),
+            .float32 => ready.keepF(@as(f64, @floatCast(col.f32s[row]))),
+            .int32 => ready.keepI(@as(i64, col.i32s[row])),
+            .int64 => ready.keepI(col.i64s[row]),
+            else => false,
+        };
+        keep[row] = ok;
+        if (ok) n_keep += 1;
+    }
+    if (n_keep == input.len) return input;
+    const columns = try allocator.alloc(Column, input.columns.len);
+    for (input.columns, 0..) |src, ci| {
+        columns[ci] = try compactColumn(allocator, src, keep, n_keep);
+    }
+    return .{ .columns = columns, .len = n_keep };
+}
+
+fn filterExpr(allocator: std.mem.Allocator, input: Batch, expr: *const sql.BoolExpr, query: ?sql.Query) !Batch {
+    if (try filterScan(allocator, input, expr)) |out| return out;
+    const keep = try allocator.alloc(bool, input.len);
+    defer allocator.free(keep);
+    var n_keep: usize = 0;
+    var row: usize = 0;
+    while (row < input.len) : (row += 1) {
+        try pollCancel();
         const ok = try evalBool(allocator, input, row, expr, query);
         keep[row] = ok;
         if (ok) n_keep += 1;
@@ -5703,30 +8967,134 @@ fn filterExpr(allocator: std.mem.Allocator, input: Batch, expr: *const sql.BoolE
     return .{ .columns = columns, .len = n_keep };
 }
 
+const Truth = enum { t, f, u };
+
 fn evalBool(allocator: std.mem.Allocator, input: Batch, row: usize, expr: *const sql.BoolExpr, query: ?sql.Query) !bool {
+    return (try evalTruth(allocator, input, row, expr, query)) == .t;
+}
+
+fn negateTruth(t: Truth) Truth {
+    return switch (t) {
+        .t => .f,
+        .f => .t,
+        .u => .u,
+    };
+}
+
+fn evalTruth(allocator: std.mem.Allocator, input: Batch, row: usize, expr: *const sql.BoolExpr, query: ?sql.Query) !Truth {
+    try enterEval();
+    defer eval_depth -= 1;
     return switch (expr.*) {
-        .cmp => |c| try evalCmp(allocator, input, row, c, query),
+        .cmp => |c| cmpTruth(allocator, input, row, c, query),
         .isnull => |p| blk: {
             const idx = try resolveCmpLeft(input, p.left, query);
             const n = input.columns[idx].isNull(row);
-            break :blk if (p.negated) !n else n;
+            break :blk if ((if (p.negated) !n else n)) .t else .f;
         },
         .like => |p| blk: {
+            const idx = try resolveCmpLeft(input, p.left, query);
+            if (input.columns[idx].isNull(row)) break :blk .u;
             const m = try evalLike(input, row, p, query);
-            break :blk if (p.negated) !m else m;
+            const t: Truth = if (m) .t else .f;
+            break :blk if (p.negated) negateTruth(t) else t;
         },
-        .in_list => |p| blk: {
-            const m = try evalInList(input, row, p, query);
-            break :blk if (p.negated) !m else m;
-        },
+        .in_list => |p| inListTruth(input, row, p, query),
         .in_query, .cmp_query, .exists => error.UnsupportedSql,
         .between => |p| blk: {
-            const m = try evalBetween(input, row, p, query);
-            break :blk if (p.negated) !m else m;
+            const t = try betweenTruth(input, row, p, query);
+            break :blk if (p.negated) negateTruth(t) else t;
         },
-        .@"and" => |b| try evalBool(allocator, input, row, b.left, query) and try evalBool(allocator, input, row, b.right, query),
-        .@"or" => |b| try evalBool(allocator, input, row, b.left, query) or try evalBool(allocator, input, row, b.right, query),
+        .@"and" => |b| blk: {
+            const l = try evalTruth(allocator, input, row, b.left, query);
+            if (l == .f) break :blk .f;
+            const r = try evalTruth(allocator, input, row, b.right, query);
+            if (r == .f) break :blk .f;
+            break :blk if (l == .u or r == .u) .u else .t;
+        },
+        .@"or" => |b| blk: {
+            const l = try evalTruth(allocator, input, row, b.left, query);
+            if (l == .t) break :blk .t;
+            const r = try evalTruth(allocator, input, row, b.right, query);
+            if (r == .t) break :blk .t;
+            break :blk if (l == .u or r == .u) .u else .f;
+        },
+        .@"not" => |inner| negateTruth(try evalTruth(allocator, input, row, inner, query)),
     };
+}
+
+const DateCell = union(enum) { not_date, null, days: i64 };
+
+fn dateColumnDays(input: Batch, row: usize, expr: *const sql.Expr) DateCell {
+    if (expr.* != .column) return .not_date;
+    const idx = input.lookup(expr.column) catch return .not_date;
+    const col = input.columns[idx];
+    if (!col.logical_date) return .not_date;
+    if (col.isNull(row)) return .null;
+    const days: i64 = switch (col.data_type) {
+        .int32 => col.i32s[row],
+        .int64 => col.i64s[row],
+        else => return .not_date,
+    };
+    return .{ .days = days };
+}
+
+fn cmpDateLiteral(input: Batch, row: usize, pred: sql.Cmp) !?Truth {
+    const left = dateColumnDays(input, row, pred.left);
+    const right = dateColumnDays(input, row, pred.right);
+    if (left != .not_date) {
+        if (pred.right.* != .literal or pred.right.literal != .string) return null;
+        if (left == .null) return .u;
+        const days = parseIsoDate(pred.right.literal.string) orelse return error.TypeMismatch;
+        return if (cmpI64(pred.op, left.days, days)) .t else .f;
+    }
+    if (right != .not_date) {
+        if (pred.left.* != .literal or pred.left.literal != .string) return null;
+        if (right == .null) return .u;
+        const days = parseIsoDate(pred.left.literal.string) orelse return error.TypeMismatch;
+        return if (cmpI64(flipCmp(pred.op), right.days, days)) .t else .f;
+    }
+    return null;
+}
+
+fn cmpTruth(allocator: std.mem.Allocator, input: Batch, row: usize, pred: sql.Cmp, query: ?sql.Query) !Truth {
+    if (try cmpDateLiteral(input, row, pred)) |t| return t;
+    const lhs = try evalValue(allocator, input, row, pred.left, query);
+    const rhs = try evalValue(allocator, input, row, pred.right, query);
+    if (lhs == .null or rhs == .null) return .u;
+    return if (try cmpCells(pred.op, lhs, rhs)) .t else .f;
+}
+
+fn inListTruth(input: Batch, row: usize, pred: sql.InList, query: ?sql.Query) !Truth {
+    const lhs = try cellFromCmpLeft(input, row, pred.left, query);
+    if (lhs == .null) return .u;
+    var saw_null = false;
+    var matched = false;
+    for (pred.values) |lit| {
+        if (lit == .null) {
+            saw_null = true;
+            continue;
+        }
+        if (try cmpCells(.eq, lhs, cellFromLiteral(lit))) {
+            matched = true;
+            break;
+        }
+    }
+    if (pred.negated) {
+        if (matched) return .f;
+        if (saw_null) return .u;
+        return .t;
+    }
+    if (matched) return .t;
+    if (saw_null) return .u;
+    return .f;
+}
+
+fn betweenTruth(input: Batch, row: usize, pred: sql.Between, query: ?sql.Query) !Truth {
+    const lhs = try cellFromCmpLeft(input, row, pred.left, query);
+    if (lhs == .null or pred.lo == .null or pred.hi == .null) return .u;
+    const ge = try cmpCells(.ge, lhs, cellFromLiteral(pred.lo));
+    const le = try cmpCells(.le, lhs, cellFromLiteral(pred.hi));
+    return if (ge and le) .t else .f;
 }
 
 fn evalLike(input: Batch, row: usize, pred: sql.Like, query: ?sql.Query) !bool {
@@ -5734,7 +9102,7 @@ fn evalLike(input: Batch, row: usize, pred: sql.Like, query: ?sql.Query) !bool {
     const col = input.columns[idx];
     if (col.isNull(row)) return false;
     if (col.data_type != .utf8) return error.TypeMismatch;
-    return likeMatch(col.strAt(row), pred.pattern);
+    return likeMatch(col.strAt(row), pred.pattern, pred.escape);
 }
 
 fn evalInList(input: Batch, row: usize, pred: sql.InList, query: ?sql.Query) !bool {
@@ -5761,34 +9129,285 @@ fn utf8Step(s: []const u8, i: usize) usize {
     return std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
 }
 
-fn likeMatch(str: []const u8, pat: []const u8) bool {
+fn likeMatchesAll(pat: []const u8, esc: u8) bool {
+    if (esc != 0 or pat.len == 0) return false;
+    for (pat) |c| if (c != '%') return false;
+    return true;
+}
+
+extern "c" fn memchr(s: [*]const u8, c: c_int, n: usize) ?*anyopaque;
+
+const LikeSeg = struct {
+    lit: []const u8,
+    head: u64,
+    head_n: u8,
+};
+
+const LikePlan = struct {
+    segs: [32]LikeSeg = undefined,
+    n: u8 = 0,
+    start_pct: bool = false,
+    end_pct: bool = false,
+    kind: enum { empty, all, segs, utf8 } = .segs,
+    /// One literal. `general` is the multi-literal matcher.
+    shape: enum { general, prefix, suffix, contains, exact } = .general,
+    pattern: []const u8 = &.{},
+    escape: u8 = 0,
+};
+
+const PlainScan = struct {
+    plan: *const LikePlan = undefined,
+    negated: bool = false,
+    matches: u64 = 0,
+    rows: u64 = 0,
+    on: bool = false,
+};
+
+threadlocal var live_plain: ?*PlainScan = null;
+
+fn glacierPlainPage(data: [*]const u8, size: usize, nvalues: i32, ctx: ?*anyopaque) callconv(.c) void {
+    const scan: *PlainScan = @ptrCast(@alignCast(ctx orelse return));
+    if (nvalues <= 0) return;
+    const got = countPlainFast(data[0..size], nvalues, scan.plan) orelse return;
+    const n: u64 = @intCast(nvalues);
+    scan.rows += n;
+    scan.matches += if (scan.negated) n - got else got;
+}
+
+fn countPlainFast(bytes: []const u8, nvalues: i32, plan: *const LikePlan) ?u64 {
+    const n: usize = @intCast(nvalues);
+    if (plan.kind == .all) return @intCast(nvalues);
+    if (plan.kind != .segs or plan.shape == .general or plan.n != 1) {
+        var matched: u64 = 0;
+        var off: usize = 0;
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            if (off + 4 > bytes.len) return null;
+            const len = std.mem.readInt(u32, bytes[off..][0..4], .little);
+            off += 4;
+            if (off + len > bytes.len) return null;
+            if (likePlanMatch(plan, bytes[off..][0..len])) matched += 1;
+            off += len;
+        }
+        return matched;
+    }
+    const lit = plan.segs[0].lit;
+    var matched: u64 = 0;
+    var off: usize = 0;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        if (off + 4 > bytes.len) return null;
+        const len = std.mem.readInt(u32, bytes[off..][0..4], .little);
+        off += 4;
+        if (off + len > bytes.len) return null;
+        const s = bytes[off..][0..len];
+        const hit = switch (plan.shape) {
+            .prefix => s.len >= lit.len and std.mem.eql(u8, s[0..lit.len], lit),
+            .suffix => s.len >= lit.len and std.mem.eql(u8, s[s.len - lit.len ..], lit),
+            .exact => s.len == lit.len and std.mem.eql(u8, s, lit),
+            .contains => findLikeLit(s, plan.segs[0]) != null,
+            .general => false,
+        };
+        if (hit) matched += 1;
+        off += len;
+    }
+    return matched;
+}
+
+fn textKeep(pred: ScanPred, plan: ?*const LikePlan, s: []const u8) ?bool {
+    if (plan) |p| {
+        const hit = likePlanMatch(p, s);
+        return if (pred.negated) !hit else hit;
+    }
+    return textPredKeep(pred, s);
+}
+
+fn packLikeHead(lit: []const u8) struct { head: u64, n: u8 } {
+    if (lit.len <= 1) return .{ .head = if (lit.len == 1) lit[0] else 0, .n = 1 };
+    const n: u8 = if (lit.len < 4) 2 else if (lit.len < 8) 4 else 8;
+    var tmp = [_]u8{0} ** 8;
+    @memcpy(tmp[0..n], lit[0..n]);
+    return .{ .head = std.mem.readInt(u64, &tmp, .little), .n = n };
+}
+
+/// Split a `%`-only pattern once. `_`, an escape, or a non-ASCII byte stays on
+/// the code-point matcher. The segments are the same shape DuckDB binds:
+/// literals in order, plus whether the pattern starts or ends with `%`.
+fn compileLike(pat: []const u8, esc: u8) LikePlan {
+    var plan = LikePlan{ .pattern = pat, .escape = esc };
+    if (esc != 0) {
+        plan.kind = .utf8;
+        return plan;
+    }
+    if (pat.len == 0) {
+        plan.kind = .empty;
+        return plan;
+    }
+    for (pat) |c| if (c >= 128 or c == '_') {
+        plan.kind = .utf8;
+        return plan;
+    };
+    plan.start_pct = pat[0] == '%';
+    plan.end_pct = pat[pat.len - 1] == '%';
+    var i: usize = 0;
+    while (i < pat.len) {
+        if (pat[i] == '%') {
+            i += 1;
+            continue;
+        }
+        const start = i;
+        while (i < pat.len and pat[i] != '%') i += 1;
+        if (plan.n == plan.segs.len) {
+            plan.kind = .utf8;
+            return plan;
+        }
+        const lit = pat[start..i];
+        const head = packLikeHead(lit);
+        plan.segs[plan.n] = .{ .lit = lit, .head = head.head, .head_n = head.n };
+        plan.n += 1;
+    }
+    if (plan.n == 0) {
+        plan.kind = .all;
+        return plan;
+    }
+    if (plan.n == 1) {
+        plan.shape = if (plan.start_pct and plan.end_pct)
+            .contains
+        else if (plan.start_pct)
+            .suffix
+        else if (plan.end_pct)
+            .prefix
+        else
+            .exact;
+    }
+    return plan;
+}
+
+fn findByte(hay: []const u8, byte: u8) ?usize {
+    if (hay.len == 0) return null;
+    if (comptime builtin.link_libc) {
+        const p = memchr(hay.ptr, byte, hay.len) orelse return null;
+        return @intFromPtr(p) - @intFromPtr(hay.ptr);
+    }
+    return std.mem.indexOfScalar(u8, hay, byte);
+}
+
+fn likeSegAt(seg: LikeSeg, hay: []const u8) bool {
+    if (seg.lit.len == 1) return hay.len > 0 and hay[0] == seg.lit[0];
+    switch (seg.head_n) {
+        2 => if (std.mem.readInt(u16, hay[0..2], .little) != @as(u16, @truncate(seg.head))) return false,
+        4 => if (std.mem.readInt(u32, hay[0..4], .little) != @as(u32, @truncate(seg.head))) return false,
+        8 => if (std.mem.readInt(u64, hay[0..8], .little) != seg.head) return false,
+        else => return false,
+    }
+    if (seg.lit.len == seg.head_n) return true;
+    return std.mem.eql(u8, hay[seg.head_n..seg.lit.len], seg.lit[seg.head_n..]);
+}
+
+/// First byte via memchr, then the widest integer that fits the literal.
+fn findLikeLit(hay: []const u8, seg: LikeSeg) ?usize {
+    const n = seg.lit.len;
+    if (n == 0) return 0;
+    if (n > hay.len) return null;
+    if (n == 1) return findByte(hay, seg.lit[0]);
+    var i: usize = 0;
+    const stop = hay.len - n + 1;
+    while (i < stop) {
+        const rel = findByte(hay[i..stop], seg.lit[0]) orelse return null;
+        const at = i + rel;
+        if (likeSegAt(seg, hay[at..])) return at;
+        i = at + 1;
+    }
+    return null;
+}
+
+fn likePlanMatch(plan: *const LikePlan, str: []const u8) bool {
+    switch (plan.kind) {
+        .empty => return str.len == 0,
+        .all => return true,
+        .utf8 => return likeUtf8(str, plan.pattern, plan.escape),
+        .segs => {},
+    }
+    var seg_i: usize = 0;
+    var s = str;
+    if (!plan.start_pct) {
+        const seg = plan.segs[0];
+        if (s.len < seg.lit.len or !likeSegAt(seg, s)) return false;
+        s = s[seg.lit.len..];
+        seg_i = 1;
+        if (plan.n == 1) return plan.end_pct or s.len == 0;
+    }
+    const last = plan.n - 1;
+    while (seg_i < last) : (seg_i += 1) {
+        const seg = plan.segs[seg_i];
+        const at = findLikeLit(s, seg) orelse return false;
+        const skip = at + seg.lit.len;
+        s = s[skip..];
+    }
+    const end = plan.segs[last];
+    if (!plan.end_pct) {
+        if (s.len < end.lit.len) return false;
+        return likeSegAt(end, s[s.len - end.lit.len ..]);
+    }
+    return findLikeLit(s, end) != null;
+}
+
+fn likeMatch(str: []const u8, pat: []const u8, esc: u8) bool {
+    const plan = compileLike(pat, esc);
+    return likePlanMatch(&plan, str);
+}
+
+fn likeUtf8(str: []const u8, pat: []const u8, esc: u8) bool {
+    const step_cap: usize = 1 << 20;
+    var steps: usize = 0;
     var si: usize = 0;
     var pi: usize = 0;
-    while (pi < pat.len) {
-        if (pat[pi] == '%') {
-            while (pi < pat.len and pat[pi] == '%') pi += 1;
-            if (pi == pat.len) return true;
-            while (si <= str.len) {
-                if (likeMatch(str[si..], pat[pi..])) return true;
-                if (si == str.len) break;
-                si += utf8Step(str, si);
+    var star_pi: ?usize = null;
+    var star_si: usize = 0;
+    while (true) {
+        steps += 1;
+        if (steps > step_cap) return false;
+        if (pi < pat.len and esc != 0 and pat[pi] == esc) {
+            if (pi + 1 >= pat.len or si >= str.len) {
+                if (star_pi == null) return false;
+            } else {
+                const plen = utf8Step(pat, pi + 1);
+                const slen = utf8Step(str, si);
+                if (plen == slen and pi + 1 + plen <= pat.len and si + slen <= str.len and
+                    std.mem.eql(u8, pat[pi + 1 ..][0..plen], str[si..][0..slen]))
+                {
+                    pi += 1 + plen;
+                    si += slen;
+                    continue;
+                }
             }
-            return false;
-        }
-        if (si >= str.len) return false;
-        if (pat[pi] == '_') {
+        } else if (pi < pat.len and pat[pi] == '%') {
+            while (pi < pat.len and pat[pi] == '%') pi += 1;
+            star_pi = pi;
+            star_si = si;
+            if (pi == pat.len) return true;
+            continue;
+        } else if (pi < pat.len and si < str.len and pat[pi] == '_') {
             si += utf8Step(str, si);
             pi += 1;
             continue;
-        }
-        const plen = utf8Step(pat, pi);
-        const slen = utf8Step(str, si);
-        if (plen != slen or pi + plen > pat.len or si + slen > str.len) return false;
-        if (!std.mem.eql(u8, pat[pi..][0..plen], str[si..][0..slen])) return false;
-        pi += plen;
-        si += slen;
+        } else if (pi < pat.len and si < str.len) {
+            const plen = utf8Step(pat, pi);
+            const slen = utf8Step(str, si);
+            if (plen == slen and pi + plen <= pat.len and si + slen <= str.len and
+                std.mem.eql(u8, pat[pi..][0..plen], str[si..][0..slen]))
+            {
+                pi += plen;
+                si += slen;
+                continue;
+            }
+        } else if (pi == pat.len and si == str.len) return true;
+        const sp = star_pi orelse return false;
+        if (star_si >= str.len) return false;
+        star_si += utf8Step(str, star_si);
+        si = star_si;
+        pi = sp;
     }
-    return si == str.len;
 }
 
 const CaseResolved = union(enum) {
@@ -5880,7 +9499,7 @@ fn resolvedAsI64(v: CaseResolved) !i64 {
     return switch (v) {
         .none => 0,
         .int => |n| n,
-        .float => |n| @intFromFloat(n),
+        .float => |n| try i64FromFloat(n),
         .str => error.TypeMismatch,
     };
 }
@@ -5963,6 +9582,7 @@ fn compactColumn(allocator: std.mem.Allocator, src: Column, keep: []const bool, 
         .len = n_keep,
         .decimal_precision = src.decimal_precision,
         .decimal_scale = src.decimal_scale,
+        .logical_date = src.logical_date,
     };
     switch (src.data_type) {
         .boolean => {
@@ -6061,6 +9681,7 @@ fn compactColumn(allocator: std.mem.Allocator, src: Column, keep: []const bool, 
 }
 
 fn evalCmp(allocator: std.mem.Allocator, input: Batch, row: usize, pred: sql.Cmp, query: ?sql.Query) !bool {
+    if (try cmpDateLiteral(input, row, pred)) |t| return t == .t;
     const lhs = try evalValue(allocator, input, row, pred.left, query);
     const rhs = try evalValue(allocator, input, row, pred.right, query);
     return cmpCells(pred.op, lhs, rhs);
@@ -6070,6 +9691,8 @@ const Cell = union(enum) {
     null,
     bool: bool,
     i64: i64,
+    /// Days since 1970-01-01. A timestamp stays `.i64` microseconds.
+    date: i64,
     f64: f64,
     utf8: []const u8,
     uuid: [16]u8,
@@ -6083,7 +9706,16 @@ const EvalError = error{
     InvalidSyntax,
     OutOfMemory,
     UnsupportedSql,
+    Overflow,
 };
+
+threadlocal var eval_depth: u16 = 0;
+const eval_depth_max: u16 = 1024;
+
+fn enterEval() EvalError!void {
+    if (eval_depth == eval_depth_max) return error.InvalidSyntax;
+    eval_depth += 1;
+}
 
 fn cellFromLiteral(lit: sql.Literal) Cell {
     return switch (lit) {
@@ -6096,6 +9728,14 @@ fn cellFromLiteral(lit: sql.Literal) Cell {
 
 fn cellFromColumn(col: Column, row: usize) Cell {
     if (col.isNull(row)) return .null;
+    if (col.logical_date) {
+        const days: i64 = switch (col.data_type) {
+            .int32 => col.i32s[row],
+            .int64 => col.i64s[row],
+            else => return .null,
+        };
+        return .{ .date = days };
+    }
     return switch (col.data_type) {
         .boolean => .{ .bool = col.bools[row] != 0 },
         .int32 => .{ .i64 = col.i32s[row] },
@@ -6114,6 +9754,8 @@ fn cellFromCmpLeft(input: Batch, row: usize, left: sql.CmpLeft, query: ?sql.Quer
 }
 
 fn evalValue(allocator: std.mem.Allocator, input: Batch, row: usize, expr: *const sql.Expr, query: ?sql.Query) EvalError!Cell {
+    try enterEval();
+    defer eval_depth -= 1;
     return switch (expr.*) {
         .literal => |lit| cellFromLiteral(lit),
         .column => |name| blk: {
@@ -6141,7 +9783,14 @@ fn evalValue(allocator: std.mem.Allocator, input: Batch, row: usize, expr: *cons
 fn cellNeg(v: Cell) !Cell {
     return switch (v) {
         .null => .null,
-        .i64 => |n| .{ .i64 = -n },
+        .i64 => |n| blk: {
+            if (n == std.math.minInt(i64)) return error.Overflow;
+            break :blk .{ .i64 = -n };
+        },
+        .date => |n| blk: {
+            if (n == std.math.minInt(i64)) return error.Overflow;
+            break :blk .{ .date = -n };
+        },
         .f64 => |n| .{ .f64 = -n },
         .decimal => |d| .{ .decimal = .{ .v = -d.v, .scale = d.scale } },
         else => error.TypeMismatch,
@@ -6152,29 +9801,84 @@ fn asF64(v: Cell) !?f64 {
     return switch (v) {
         .null => null,
         .i64 => |n| @floatFromInt(n),
+        .date => |n| @floatFromInt(n),
         .f64 => |n| n,
         .decimal => |d| @as(f64, @floatFromInt(d.v)) / @as(f64, @floatFromInt(pow10i128(d.scale))),
         else => error.TypeMismatch,
     };
 }
 
+fn i64FromFloat(n: f64) !i64 {
+    if (!std.math.isFinite(n)) return error.Overflow;
+    if (n < -9223372036854775808.0 or n >= 9223372036854775808.0) return error.Overflow;
+    return @intFromFloat(n);
+}
+
+fn i64FromRound(n: f64) !i64 {
+    if (!std.math.isFinite(n)) return error.Overflow;
+    return i64FromFloat(@round(n));
+}
+
 fn asI64(v: Cell) !?i64 {
     return switch (v) {
         .null => null,
         .i64 => |n| n,
-        .f64 => |n| @intFromFloat(n),
+        .date => |n| n,
+        .f64 => |n| try i64FromFloat(n),
         else => error.TypeMismatch,
     };
 }
 
+fn i64Checked(op: sql.ArithOp, a: i64, b: i64) !i64 {
+    switch (op) {
+        .add => {
+            const r = @addWithOverflow(a, b);
+            if (r[1] != 0) return error.Overflow;
+            return r[0];
+        },
+        .sub => {
+            const r = @subWithOverflow(a, b);
+            if (r[1] != 0) return error.Overflow;
+            return r[0];
+        },
+        .mul => {
+            const r = @mulWithOverflow(a, b);
+            if (r[1] != 0) return error.Overflow;
+            return r[0];
+        },
+        .div => {
+            if (b == 0) return error.TypeMismatch;
+            if (a == std.math.minInt(i64) and b == -1) return error.Overflow;
+            return @divTrunc(a, b);
+        },
+        .mod => {
+            if (b == 0) return error.TypeMismatch;
+            if (a == std.math.minInt(i64) and b == -1) return error.Overflow;
+            return @rem(a, b);
+        },
+    }
+}
+
 fn cellArith(op: sql.ArithOp, lhs: Cell, rhs: Cell) !Cell {
     if (lhs == .null or rhs == .null) return .null;
+    if (lhs == .date or rhs == .date) {
+        if (lhs == .date and rhs == .date) {
+            if (op == .sub) return .{ .i64 = try i64Checked(.sub, lhs.date, rhs.date) };
+            return error.TypeMismatch;
+        }
+        const days = if (lhs == .date) lhs.date else rhs.date;
+        const other = if (lhs == .date) rhs else lhs;
+        if (other == .i64 and (op == .add or op == .sub)) {
+            if (rhs == .date and op == .sub) return .{ .i64 = try i64Checked(.sub, other.i64, days) };
+            const delta: i64 = if (op == .sub) try i64Checked(.sub, 0, other.i64) else other.i64;
+            return .{ .date = try i64Checked(.add, days, delta) };
+        }
+    }
     const use_float = lhs == .f64 or rhs == .f64 or lhs == .decimal or rhs == .decimal or op == .div;
     if (op == .mod) {
         const a = try asI64(lhs) orelse return .null;
         const b = try asI64(rhs) orelse return .null;
-        if (b == 0) return error.TypeMismatch;
-        return .{ .i64 = @rem(a, b) };
+        return .{ .i64 = try i64Checked(.mod, a, b) };
     }
     if (use_float) {
         const a = try asF64(lhs) orelse return .null;
@@ -6191,14 +9895,8 @@ fn cellArith(op: sql.ArithOp, lhs: Cell, rhs: Cell) !Cell {
     }
     const a = try asI64(lhs) orelse return .null;
     const b = try asI64(rhs) orelse return .null;
-    const out: i64 = switch (op) {
-        .add => a + b,
-        .sub => a - b,
-        .mul => a * b,
-        .div => if (b == 0) return .null else @divTrunc(a, b),
-        .mod => return error.TypeMismatch,
-    };
-    return .{ .i64 = out };
+    if (op == .div and b == 0) return .null;
+    return .{ .i64 = try i64Checked(op, a, b) };
 }
 
 fn evalCall(allocator: std.mem.Allocator, input: Batch, row: usize, c: sql.Call, query: ?sql.Query) EvalError!Cell {
@@ -6207,7 +9905,7 @@ fn evalCall(allocator: std.mem.Allocator, input: Batch, row: usize, c: sql.Call,
     switch (c.kind) {
         .abs => return switch (a0) {
             .null => .null,
-            .i64 => |n| .{ .i64 = absI64(n) },
+            .i64 => |n| .{ .i64 = try absI64(n) },
             .f64 => |n| .{ .f64 = @abs(n) },
             .decimal => |d| .{ .decimal = .{ .v = if (d.v < 0) -d.v else d.v, .scale = d.scale } },
             else => error.TypeMismatch,
@@ -6277,8 +9975,7 @@ fn evalCall(allocator: std.mem.Allocator, input: Batch, row: usize, c: sql.Call,
                 else => return error.TypeMismatch,
             };
             const ts = try evalValue(allocator, input, row, c.args[1], query);
-            const micros = try asI64(ts) orelse return .null;
-            return .{ .i64 = try dateTruncMicros(unit, micros) };
+            return truncTemporal(unit, ts);
         },
         .upper => {
             const s = switch (a0) {
@@ -6298,7 +9995,7 @@ fn evalCall(allocator: std.mem.Allocator, input: Batch, row: usize, c: sql.Call,
                 .utf8 => |s| s,
                 else => return error.TypeMismatch,
             };
-            return .{ .i64 = @intCast(s.len) };
+            return .{ .i64 = try utf8Codepoints(s) };
         },
         .trim, .ltrim, .rtrim => {
             const s = switch (a0) {
@@ -6335,11 +10032,11 @@ fn evalCall(allocator: std.mem.Allocator, input: Batch, row: usize, c: sql.Call,
                 else => return error.TypeMismatch,
             };
             const ts = try evalValue(allocator, input, row, c.args[1], query);
-            const micros = try asI64(ts) orelse return .null;
-            return .{ .i64 = try extractField(unit, micros) };
+            if (ts == .null) return .null;
+            return .{ .i64 = try calendarField(ts, unit) };
         },
         .year, .month, .day, .hour, .minute, .second => {
-            const micros = try asI64(a0) orelse return .null;
+            if (a0 == .null) return .null;
             const unit: []const u8 = switch (c.kind) {
                 .year => "year",
                 .month => "month",
@@ -6349,7 +10046,7 @@ fn evalCall(allocator: std.mem.Allocator, input: Batch, row: usize, c: sql.Call,
                 .second => "second",
                 else => unreachable,
             };
-            return .{ .i64 = try extractField(unit, micros) };
+            return .{ .i64 = try calendarField(a0, unit) };
         },
         .left, .right => {
             const s = switch (a0) {
@@ -6481,17 +10178,66 @@ fn replaceAll(allocator: std.mem.Allocator, s: []const u8, from: []const u8, to:
     return buf.toOwnedSlice(allocator);
 }
 
-fn extractField(unit: []const u8, micros: i64) EvalError!i64 {
-    const days = @divFloor(micros, us_per_day);
-    const civil = civilFromUnixDays(days);
+fn calendarField(v: Cell, unit: []const u8) EvalError!i64 {
+    return switch (v) {
+        .date => |days| extractFromDays(unit, days),
+        .i64 => |micros| extractField(unit, micros),
+        .utf8 => |s| extractFromDays(unit, parseIsoDate(s) orelse return error.TypeMismatch),
+        else => error.TypeMismatch,
+    };
+}
+
+fn truncTemporal(unit: []const u8, v: Cell) EvalError!Cell {
+    return switch (v) {
+        .null => .null,
+        .date => |days| .{ .date = try dateTruncDays(unit, days) },
+        .i64 => |micros| .{ .i64 = try dateTruncMicros(unit, micros) },
+        .utf8 => |s| .{ .date = try dateTruncDays(unit, parseIsoDate(s) orelse return error.TypeMismatch) },
+        else => error.TypeMismatch,
+    };
+}
+
+fn extractFromDays(unit: []const u8, days: i64) EvalError!i64 {
+    const civil = try civilFromUnixDays(days);
     if (eqlUnit(unit, "year") or eqlUnit(unit, "years")) return civil.year;
     if (eqlUnit(unit, "month") or eqlUnit(unit, "months")) return @intCast(civil.month);
     if (eqlUnit(unit, "day") or eqlUnit(unit, "days")) return @intCast(civil.day);
-    const tod = micros - days * us_per_day;
+    if (eqlUnit(unit, "hour") or eqlUnit(unit, "hours")) return 0;
+    if (eqlUnit(unit, "minute") or eqlUnit(unit, "minutes")) return 0;
+    if (eqlUnit(unit, "second") or eqlUnit(unit, "seconds")) return 0;
+    return error.InvalidSyntax;
+}
+
+fn dateTruncDays(unit: []const u8, days: i64) EvalError!i64 {
+    if (eqlUnit(unit, "hour") or eqlUnit(unit, "hours") or
+        eqlUnit(unit, "minute") or eqlUnit(unit, "minutes") or
+        eqlUnit(unit, "second") or eqlUnit(unit, "seconds") or
+        eqlUnit(unit, "day") or eqlUnit(unit, "days"))
+        return days;
+    const civil = try civilFromUnixDays(days);
+    if (eqlUnit(unit, "month") or eqlUnit(unit, "months"))
+        return unixDaysFromCivil(civil.year, civil.month, 1);
+    if (eqlUnit(unit, "year") or eqlUnit(unit, "years"))
+        return unixDaysFromCivil(civil.year, 1, 1);
+    return error.InvalidSyntax;
+}
+
+fn extractField(unit: []const u8, micros: i64) EvalError!i64 {
+    const days = @divFloor(micros, us_per_day);
+    const civil = try civilFromUnixDays(days);
+    if (eqlUnit(unit, "year") or eqlUnit(unit, "years")) return civil.year;
+    if (eqlUnit(unit, "month") or eqlUnit(unit, "months")) return @intCast(civil.month);
+    if (eqlUnit(unit, "day") or eqlUnit(unit, "days")) return @intCast(civil.day);
+    const tod = try subI64(micros, try mulI64(days, us_per_day));
     if (eqlUnit(unit, "hour") or eqlUnit(unit, "hours")) return @divFloor(tod, us_per_hour);
     if (eqlUnit(unit, "minute") or eqlUnit(unit, "minutes")) return @divFloor(@mod(tod, us_per_hour), us_per_minute);
     if (eqlUnit(unit, "second") or eqlUnit(unit, "seconds")) return @divFloor(@mod(tod, us_per_minute), us_per_second);
     return error.InvalidSyntax;
+}
+
+fn utf8Codepoints(s: []const u8) !i64 {
+    const n = std.unicode.utf8CountCodepoints(s) catch return error.TypeMismatch;
+    return std.math.cast(i64, n) orelse return error.Overflow;
 }
 
 fn substrUtf8(s: []const u8, start: i64, count: ?i64) []const u8 {
@@ -6515,21 +10261,25 @@ const us_per_minute: i64 = 60 * us_per_second;
 const us_per_hour: i64 = 60 * us_per_minute;
 const us_per_day: i64 = 24 * us_per_hour;
 
+fn truncUnit(micros: i64, unit: i64) EvalError!i64 {
+    return mulI64(@divFloor(micros, unit), unit);
+}
+
 fn dateTruncMicros(unit: []const u8, micros: i64) EvalError!i64 {
     if (eqlUnit(unit, "second") or eqlUnit(unit, "seconds"))
-        return @divFloor(micros, us_per_second) * us_per_second;
+        return truncUnit(micros, us_per_second);
     if (eqlUnit(unit, "minute") or eqlUnit(unit, "minutes"))
-        return @divFloor(micros, us_per_minute) * us_per_minute;
+        return truncUnit(micros, us_per_minute);
     if (eqlUnit(unit, "hour") or eqlUnit(unit, "hours"))
-        return @divFloor(micros, us_per_hour) * us_per_hour;
+        return truncUnit(micros, us_per_hour);
     if (eqlUnit(unit, "day") or eqlUnit(unit, "days"))
-        return @divFloor(micros, us_per_day) * us_per_day;
+        return truncUnit(micros, us_per_day);
     const days = @divFloor(micros, us_per_day);
-    const civil = civilFromUnixDays(days);
+    const civil = try civilFromUnixDays(days);
     if (eqlUnit(unit, "month") or eqlUnit(unit, "months"))
-        return unixDaysFromCivil(civil.year, civil.month, 1) * us_per_day;
+        return mulI64(try unixDaysFromCivil(civil.year, civil.month, 1), us_per_day);
     if (eqlUnit(unit, "year") or eqlUnit(unit, "years"))
-        return unixDaysFromCivil(civil.year, 1, 1) * us_per_day;
+        return mulI64(try unixDaysFromCivil(civil.year, 1, 1), us_per_day);
     return error.InvalidSyntax;
 }
 
@@ -6537,29 +10287,83 @@ fn eqlUnit(a: []const u8, b: []const u8) bool {
     return std.ascii.eqlIgnoreCase(a, b);
 }
 
-fn civilFromUnixDays(z: i64) struct { year: i64, month: u32, day: u32 } {
-    const z0 = z + 719468;
+fn civilFromUnixDays(z: i64) EvalError!struct { year: i64, month: u32, day: u32 } {
+    const z0 = try addI64(z, 719468);
     const era = @divFloor(z0, 146097);
-    const doe: i64 = z0 - era * 146097;
-    const yoe: i64 = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
-    var y = yoe + era * 400;
-    const doy: i64 = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
-    const mp: i64 = @divFloor(5 * doy + 2, 153);
-    const d: i64 = doy - @divFloor(153 * mp + 2, 5) + 1;
-    const m: i64 = mp + (if (mp < 10) @as(i64, 3) else -9);
-    if (m <= 2) y += 1;
-    return .{ .year = y, .month = @intCast(m), .day = @intCast(d) };
+    const doe: i64 = try subI64(z0, try mulI64(era, 146097));
+    const yoe: i64 = @divFloor(try subI64(try addI64(try subI64(doe, @divFloor(doe, 1460)), @divFloor(doe, 36524)), @divFloor(doe, 146096)), 365);
+    var y = try addI64(yoe, try mulI64(era, 400));
+    const doy: i64 = try subI64(doe, try subI64(try addI64(try mulI64(365, yoe), @divFloor(yoe, 4)), @divFloor(yoe, 100)));
+    const mp: i64 = @divFloor(try addI64(try mulI64(5, doy), 2), 153);
+    const d: i64 = try addI64(try subI64(doy, @divFloor(try addI64(try mulI64(153, mp), 2), 5)), 1);
+    const m: i64 = try addI64(mp, if (mp < 10) @as(i64, 3) else -9);
+    if (m <= 2) y = try addI64(y, 1);
+    return .{
+        .year = y,
+        .month = std.math.cast(u32, m) orelse return error.Overflow,
+        .day = std.math.cast(u32, d) orelse return error.Overflow,
+    };
 }
 
-fn unixDaysFromCivil(y: i64, m: u32, d: u32) i64 {
+fn unixDaysFromCivil(y: i64, m: u32, d: u32) EvalError!i64 {
     var yy = y;
     const mm: i64 = m;
-    if (mm <= 2) yy -= 1;
+    if (mm <= 2) yy = try subI64(yy, 1);
     const era = @divFloor(yy, 400);
-    const yoe = yy - era * 400;
-    const doy = @divFloor(153 * (mm + (if (mm > 2) @as(i64, -3) else 9)) + 2, 5) + @as(i64, d) - 1;
-    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
-    return era * 146097 + doe - 719468;
+    const yoe = try subI64(yy, try mulI64(era, 400));
+    const adj: i64 = if (mm > 2) -3 else 9;
+    const doy = try subI64(try addI64(@divFloor(try addI64(try mulI64(153, try addI64(mm, adj)), 2), 5), d), 1);
+    const doe = try addI64(try subI64(try addI64(try mulI64(yoe, 365), @divFloor(yoe, 4)), @divFloor(yoe, 100)), doy);
+    return try subI64(try addI64(try mulI64(era, 146097), doe), 719468);
+}
+
+test "length counts unicode code points" {
+    try std.testing.expectEqual(@as(i64, 0), try utf8Codepoints(""));
+    try std.testing.expectEqual(@as(i64, 4), try utf8Codepoints("ação"));
+    try std.testing.expectEqual(@as(i64, 1), try utf8Codepoints("🦆"));
+    try std.testing.expectError(error.TypeMismatch, utf8Codepoints("\xff"));
+}
+
+test "iso date is days since the unix epoch" {
+    try std.testing.expectEqual(@as(i64, 0), parseIsoDate("1970-01-01").?);
+    try std.testing.expectEqual(@as(i64, 8095), parseIsoDate("1992-03-01").?);
+    try std.testing.expect(parseIsoDate("1998-09-02") != null);
+    try std.testing.expect(parseIsoDate("1992-02-31") == null);
+}
+
+test "window offset does not cast a huge preceding" {
+    const huge = std.math.maxInt(u64);
+    const back = rowsFrameSpan(10, 3, .{
+        .unit = .rows,
+        .start = .{ .preceding = huge },
+        .end = .current_row,
+    });
+    try std.testing.expect(!back.empty);
+    try std.testing.expectEqual(@as(usize, 0), back.start);
+    try std.testing.expectEqual(@as(usize, 3), back.end);
+    const fwd = rowsFrameSpan(10, 3, .{
+        .unit = .rows,
+        .start = .current_row,
+        .end = .{ .following = huge },
+    });
+    try std.testing.expect(!fwd.empty);
+    try std.testing.expectEqual(@as(usize, 3), fwd.start);
+    try std.testing.expectEqual(@as(usize, 9), fwd.end);
+}
+
+test "calendar fields follow the value unit" {
+    try std.testing.expectEqual(@as(i64, 1998), try extractFromDays("year", 10471));
+    try std.testing.expectEqual(@as(i64, 9), try extractFromDays("month", 10471));
+    try std.testing.expectEqual(@as(i64, 2), try extractFromDays("day", 10471));
+    try std.testing.expectEqual(@as(i64, 0), try extractFromDays("hour", 10471));
+    try std.testing.expectEqual(@as(i64, 1970), try extractField("year", 0));
+    try std.testing.expectEqual(@as(i64, 1998), try calendarField(.{ .utf8 = "1998-09-02" }, "year"));
+    try std.testing.expectEqual(@as(i64, 1998), try calendarField(.{ .date = 10471 }, "year"));
+}
+
+test "date_trunc rejects an overflowing timestamp" {
+    try std.testing.expectError(error.Overflow, dateTruncMicros("second", std.math.minInt(i64)));
+    try std.testing.expectEqual(@as(i64, 1_000_000), try dateTruncMicros("second", 1_500_000));
 }
 
 fn castCell(v: Cell, ty: sql.CastType) !Cell {
@@ -6638,7 +10442,7 @@ fn cmpCells(op: sql.CmpOp, lhs: Cell, rhs: Cell) !bool {
 
 fn cellType(v: Cell) DataType {
     return switch (v) {
-        .null, .i64 => .int64,
+        .null, .i64, .date => .int64,
         .bool => .boolean,
         .f64 => .float64,
         .utf8 => .utf8,
@@ -6650,15 +10454,18 @@ fn cellType(v: Cell) DataType {
 fn evalComputed(allocator: std.mem.Allocator, input: Batch, c: sql.Computed, query: sql.Query) !Column {
     const name = c.alias orelse c.sql_text;
     var ty: DataType = .int64;
+    var as_date = false;
     var row: usize = 0;
     while (row < input.len) : (row += 1) {
+        try pollCancel();
         const v = try evalValue(allocator, input, row, c.expr, query);
         if (v != .null) {
+            as_date = v == .date;
             ty = cellType(v);
             break;
         }
     }
-    var dst: Column = .{ .name = name, .data_type = ty, .len = input.len };
+    var dst: Column = .{ .name = name, .data_type = ty, .len = input.len, .logical_date = as_date };
     const valid = try allocator.alloc(u8, input.len);
     switch (ty) {
         .int64, .timestamp, .timestamptz => dst.i64s = try allocator.alloc(i64, input.len),
@@ -6675,6 +10482,7 @@ fn evalComputed(allocator: std.mem.Allocator, input: Batch, c: sql.Computed, que
     var utf8_bytes: std.ArrayList(u8) = .empty;
     row = 0;
     while (row < input.len) : (row += 1) {
+        try pollCancel();
         const v = try evalValue(allocator, input, row, c.expr, query);
         if (v == .null) {
             valid[row] = 0;
@@ -6893,6 +10701,7 @@ const AggState = struct {
     sum_i: i64 = 0,
     sum_f: f64 = 0,
     sum_d: i128 = 0,
+    sum_w: i128 = 0,
     min_i: i64 = 0,
     max_i: i64 = 0,
     min_f: f64 = 0,
@@ -6907,6 +10716,8 @@ const AggState = struct {
     is_str: bool = false,
     is_decimal: bool = false,
     is_uuid: bool = false,
+    is_date: bool = false,
+    wide_sum: bool = false,
     inited: bool = false,
     decimal_precision: i32 = 0,
     decimal_scale: i32 = 0,
@@ -6935,6 +10746,7 @@ fn feed(state: *AggState, col: ?Column, row: usize, str_alloc: ?std.mem.Allocato
         return;
     };
     if (c.isNull(row)) return;
+    if (c.logical_date and (state.kind == .min or state.kind == .max)) state.is_date = true;
     if (state.distinct) {
         const a = str_alloc orelse return error.InvalidSyntax;
         const key = try encodeColKey(a, c, row);
@@ -6954,7 +10766,9 @@ fn feed(state: *AggState, col: ?Column, row: usize, str_alloc: ?std.mem.Allocato
                 state.is_decimal = true;
                 state.decimal_precision = c.decimal_precision;
                 state.decimal_scale = c.decimal_scale;
-                state.sum_d += c.i128s[row];
+                const summed = @addWithOverflow(state.sum_d, c.i128s[row]);
+                if (summed[1] != 0) return error.Overflow;
+                state.sum_d = summed[0];
                 const scale = pow10i128(c.decimal_scale);
                 state.sum_f += @as(f64, @floatFromInt(c.i128s[row])) / @as(f64, @floatFromInt(scale));
             } else if (c.data_type == .float64 or c.data_type == .float32) {
@@ -6962,8 +10776,7 @@ fn feed(state: *AggState, col: ?Column, row: usize, str_alloc: ?std.mem.Allocato
                 state.sum_f += if (c.data_type == .float32) @floatCast(c.f32s[row]) else c.f64s[row];
             } else {
                 const v = try numericI64(c, row);
-                state.sum_i += v;
-                state.sum_f += @floatFromInt(v);
+                state.sum_w = try addI128(state.sum_w, @as(i128, v));
             }
         },
         .min => switch (c.data_type) {
@@ -7132,7 +10945,7 @@ fn aggOutType(state: AggState, src: ?Column) DataType {
     return switch (state.kind) {
         .count => .int64,
         .avg => .float64,
-        .sum => if (state.is_float) .float64 else if (state.is_decimal) .decimal128 else .int64,
+        .sum => if (state.is_float) .float64 else if (state.is_decimal or state.wide_sum or !i128FitsI64(state.sum_w)) .decimal128 else .int64,
         .min, .max => if (src) |c| c.data_type else .int64,
     };
 }
@@ -7158,9 +10971,16 @@ fn finalizeAgg(allocator: std.mem.Allocator, state: AggState, src: ?Column, name
         .decimal_precision = state.decimal_precision,
         .decimal_scale = state.decimal_scale,
     };
+    var state_date = state.is_date;
     if (src) |c| {
         if (col.decimal_precision == 0) col.decimal_precision = c.decimal_precision;
         if (col.decimal_scale == 0) col.decimal_scale = c.decimal_scale;
+        if ((state.kind == .min or state.kind == .max) and c.logical_date) state_date = true;
+    }
+    if (state.kind == .min or state.kind == .max) col.logical_date = state_date;
+    if (col.data_type == .decimal128 and !state.is_decimal and col.decimal_precision == 0) {
+        col.decimal_precision = 38;
+        col.decimal_scale = 0;
     }
     switch (col.data_type) {
         .int64, .timestamp, .timestamptz => col.i64s = try allocator.alloc(i64, n_groups),
@@ -7190,12 +11010,18 @@ fn writeAggCell(col: *Column, state: AggState, row: usize, allocator: std.mem.Al
             if (col.data_type == .float64) {
                 col.f64s[row] = state.sum_f;
             } else if (col.data_type == .decimal128) {
-                col.i128s[row] = state.sum_d;
+                col.i128s[row] = if (state.is_decimal) state.sum_d else state.sum_w;
             } else {
-                col.i64s[row] = state.sum_i;
+                col.i64s[row] = @intCast(state.sum_w);
             }
         },
-        .avg => col.f64s[row] = if (state.count == 0) 0 else state.sum_f / @as(f64, @floatFromInt(state.count)),
+        .avg => {
+            const sum: f64 = if (state.is_float or state.is_decimal)
+                state.sum_f
+            else
+                @floatFromInt(state.sum_w);
+            col.f64s[row] = if (state.count == 0) 0 else sum / @as(f64, @floatFromInt(state.count));
+        },
         .min => switch (col.data_type) {
             .int64, .timestamp, .timestamptz => col.i64s[row] = state.min_i,
             .int32 => col.i32s[row] = @intCast(state.min_i),
@@ -7234,6 +11060,7 @@ fn copyKeyColumn(allocator: std.mem.Allocator, src: Column, first_rows: []const 
         .len = first_rows.len,
         .decimal_precision = src.decimal_precision,
         .decimal_scale = src.decimal_scale,
+        .logical_date = src.logical_date,
     };
     switch (src.data_type) {
         .boolean => {
@@ -7329,6 +11156,7 @@ fn nullsLike(allocator: std.mem.Allocator, src: Column, n: usize, name: []const 
         .len = n,
         .decimal_precision = src.decimal_precision,
         .decimal_scale = src.decimal_scale,
+        .logical_date = src.logical_date,
     };
     try allocTyped(allocator, &dst, n);
     if (src.data_type == .utf8) {
@@ -7374,6 +11202,7 @@ fn aggregateGroupingSets(allocator: std.mem.Allocator, input: Batch, query: sql.
         }
         var row: usize = 0;
         while (row < input.len) : (row += 1) {
+            try pollCancel();
             for (idx_per_set, 0..) |idxs, set_i| {
                 const encoded = try encodeSetKey(allocator, input, row, set_i, idxs);
                 if (groups.getPtr(encoded)) |g| {
@@ -7464,10 +11293,11 @@ fn aggregateGroupingSets(allocator: std.mem.Allocator, input: Batch, query: sql.
             .agg => |agg| {
                 const src = try aggColumn(input, agg);
                 const name = try aggName(allocator, agg);
-                const template = if (n_groups == 0)
+                var template = if (n_groups == 0)
                     AggState{ .kind = agg.kind }
                 else
                     groups.values()[0].states[agg_i];
+                if (n_groups > 0) for (groups.values()) |grp| widenIntegerSum(&template, grp.states[agg_i]);
                 var col = try finalizeAgg(allocator, template, src, name, n_groups);
                 if (n_groups > 0) {
                     for (groups.values(), 0..) |grp, gi| {
@@ -7496,6 +11326,7 @@ fn aggregateBatch(allocator: std.mem.Allocator, input: Batch, query: sql.Query) 
 
     var row: usize = 0;
     while (row < input.len) : (row += 1) {
+        try pollCancel();
         if (group_idxs.len == 0) {
             if (groups.getPtr("")) |g| {
                 try feedRow(g.states, input, query, row, allocator);
@@ -7578,10 +11409,11 @@ fn aggregateBatch(allocator: std.mem.Allocator, input: Batch, query: sql.Query) 
             .agg => |agg| {
                 const src = try aggColumn(input, agg);
                 const name = try aggName(allocator, agg);
-                const template = if (n_groups == 0)
+                var template = if (n_groups == 0)
                     AggState{ .kind = agg.kind }
                 else
                     groups.values()[0].states[agg_i];
+                if (n_groups > 0) for (groups.values()) |g| widenIntegerSum(&template, g.states[agg_i]);
                 var col = try finalizeAgg(allocator, template, src, name, n_groups);
                 if (n_groups > 0) {
                     for (groups.values(), 0..) |g, gi| {
@@ -7639,8 +11471,63 @@ fn sortBatch(allocator: std.mem.Allocator, input: Batch, keys: []const sql.Order
     }
     const idx = try allocator.alloc(usize, input.len);
     for (idx, 0..) |*slot, i| slot.* = i;
-    std.mem.sort(usize, idx, SortCtx{ .batch = input, .keys = keys }, SortCtx.lessThan);
+    try sortChecked(idx, SortCtx{ .batch = input, .keys = keys });
     return gatherRows(allocator, input, idx);
+}
+
+fn sortChecked(idx: []usize, ctx: SortCtx) !void {
+    const chunk: usize = 1 << 18;
+    if (idx.len <= chunk) {
+        std.mem.sort(usize, idx, ctx, SortCtx.lessThan);
+        try checkCancel();
+        return;
+    }
+    var off: usize = 0;
+    while (off < idx.len) {
+        try checkCancel();
+        const n = @min(chunk, idx.len - off);
+        std.mem.sort(usize, idx[off..][0..n], ctx, SortCtx.lessThan);
+        off += n;
+    }
+    const scratch = try std.heap.page_allocator.alloc(usize, idx.len);
+    defer std.heap.page_allocator.free(scratch);
+    var width = chunk;
+    var from_idx = true;
+    while (width < idx.len) {
+        try checkCancel();
+        const src = if (from_idx) idx else scratch;
+        const dst = if (from_idx) scratch else idx;
+        var i: usize = 0;
+        while (i < idx.len) {
+            try pollCancel();
+            const a1 = @min(i + width, idx.len);
+            const b1 = @min(a1 + width, idx.len);
+            try mergeSortedIdx(dst[i..b1], src[i..a1], src[a1..b1], ctx);
+            i = b1;
+        }
+        width *= 2;
+        from_idx = !from_idx;
+    }
+    if (!from_idx) @memcpy(idx, scratch);
+}
+
+fn mergeSortedIdx(dst: []usize, left: []const usize, right: []const usize, ctx: SortCtx) !void {
+    var i: usize = 0;
+    var j: usize = 0;
+    var o: usize = 0;
+    while (i < left.len and j < right.len) {
+        if (o & 16383 == 0) try pollCancel();
+        if (SortCtx.lessThan(ctx, right[j], left[i])) {
+            dst[o] = right[j];
+            j += 1;
+        } else {
+            dst[o] = left[i];
+            i += 1;
+        }
+        o += 1;
+    }
+    if (i < left.len) @memcpy(dst[o..][0 .. left.len - i], left[i..]);
+    if (j < right.len) @memcpy(dst[o..][0 .. right.len - j], right[j..]);
 }
 
 fn distinctBatch(allocator: std.mem.Allocator, input: Batch) !Batch {
@@ -7651,6 +11538,7 @@ fn distinctBatch(allocator: std.mem.Allocator, input: Batch) !Batch {
     var keep: std.ArrayList(usize) = .empty;
     var row: usize = 0;
     while (row < input.len) : (row += 1) {
+        try pollCancel();
         const key = try encodeKey(allocator, input, row, col_idxs);
         const gop = try seen.getOrPut(allocator, key);
         if (gop.found_existing) {
@@ -7713,7 +11601,8 @@ fn evalScalar(allocator: std.mem.Allocator, input: Batch, s: sql.Scalar) !Column
     };
 }
 
-fn absI64(v: i64) i64 {
+fn absI64(v: i64) !i64 {
+    if (v == std.math.minInt(i64)) return error.Overflow;
     if (v >= 0) return v;
     return -v;
 }
@@ -7725,6 +11614,7 @@ fn evalAbs(allocator: std.mem.Allocator, src: Column, name: []const u8) !Column 
         .len = src.len,
         .decimal_precision = src.decimal_precision,
         .decimal_scale = src.decimal_scale,
+        .logical_date = src.logical_date,
     };
     switch (src.data_type) {
         .int32 => {
@@ -7736,7 +11626,7 @@ fn evalAbs(allocator: std.mem.Allocator, src: Column, name: []const u8) !Column 
         },
         .int64 => {
             dst.i64s = try allocator.alloc(i64, src.len);
-            for (src.i64s, 0..) |v, i| dst.i64s[i] = absI64(v);
+            for (src.i64s, 0..) |v, i| dst.i64s[i] = try absI64(v);
         },
         .float32 => {
             dst.f32s = try allocator.alloc(f32, src.len);
@@ -7757,7 +11647,14 @@ fn evalAbs(allocator: std.mem.Allocator, src: Column, name: []const u8) !Column 
 }
 
 fn evalRound(allocator: std.mem.Allocator, src: Column, name: []const u8) !Column {
-    var dst: Column = .{ .name = name, .data_type = src.data_type, .len = src.len };
+    var dst: Column = .{
+        .name = name,
+        .data_type = src.data_type,
+        .len = src.len,
+        .decimal_precision = src.decimal_precision,
+        .decimal_scale = src.decimal_scale,
+        .logical_date = src.logical_date,
+    };
     switch (src.data_type) {
         .int32 => dst.i32s = src.i32s,
         .int64 => dst.i64s = src.i64s,
@@ -7790,6 +11687,7 @@ fn evalCoalesce(allocator: std.mem.Allocator, input: Batch, s: sql.Scalar) !Colu
         .len = n,
         .decimal_precision = src.decimal_precision,
         .decimal_scale = src.decimal_scale,
+        .logical_date = src.logical_date,
     };
     try allocTyped(allocator, &dst, n);
 
@@ -7888,10 +11786,10 @@ fn cellAsI64(col: Column, row: usize) !i64 {
         .boolean => @as(i64, col.bools[row]),
         .int32 => col.i32s[row],
         .int64, .timestamp, .timestamptz => col.i64s[row],
-        .float32 => @intFromFloat(@round(col.f32s[row])),
-        .float64 => @intFromFloat(@round(col.f64s[row])),
+        .float32 => try i64FromRound(col.f32s[row]),
+        .float64 => try i64FromRound(col.f64s[row]),
         .utf8 => std.fmt.parseInt(i64, col.strAt(row), 10) catch error.TypeMismatch,
-        .decimal128 => @intCast(@divTrunc(col.i128s[row], pow10i128(col.decimal_scale))),
+        .decimal128 => std.math.cast(i64, @divTrunc(col.i128s[row], pow10i128(col.decimal_scale))) orelse return error.Overflow,
         .uuid => error.TypeMismatch,
     };
 }
@@ -8020,6 +11918,7 @@ fn gatherColumnMaybe(allocator: std.mem.Allocator, src: Column, refs: []const Jo
         .len = refs.len,
         .decimal_precision = src.decimal_precision,
         .decimal_scale = src.decimal_scale,
+        .logical_date = src.logical_date,
     };
     switch (src.data_type) {
         .boolean => {
@@ -8083,6 +11982,7 @@ fn gatherColumn(allocator: std.mem.Allocator, src: Column, idx: []const usize) !
         .len = idx.len,
         .decimal_precision = src.decimal_precision,
         .decimal_scale = src.decimal_scale,
+        .logical_date = src.logical_date,
     };
     switch (src.data_type) {
         .boolean => {
@@ -8193,6 +12093,7 @@ fn concatColumn(allocator: std.mem.Allocator, parts: []const Batch, ci: usize, t
         .len = total,
         .decimal_precision = template.decimal_precision,
         .decimal_scale = template.decimal_scale,
+        .logical_date = template.logical_date,
     };
     switch (template.data_type) {
         .boolean => {
@@ -8436,14 +12337,17 @@ fn copyTypedCell(dst: *Column, di: usize, src: Column, si: usize) void {
 
 fn writeLitCell(dst: *Column, row: usize, lit: sql.Literal) !void {
     switch (dst.data_type) {
-        .int32 => dst.i32s[row] = @intCast(switch (lit) {
-            .int => |v| v,
-            .float => |v| @as(i64, @intFromFloat(v)),
-            .string, .null => return error.TypeMismatch,
-        }),
+        .int32 => {
+            const n: i64 = switch (lit) {
+                .int => |v| v,
+                .float => |v| try i64FromFloat(v),
+                .string, .null => return error.TypeMismatch,
+            };
+            dst.i32s[row] = std.math.cast(i32, n) orelse return error.Overflow;
+        },
         .int64, .timestamp, .timestamptz => dst.i64s[row] = switch (lit) {
             .int => |v| v,
-            .float => |v| @intFromFloat(v),
+            .float => |v| try i64FromFloat(v),
             .string, .null => return error.TypeMismatch,
         },
         .float32 => dst.f32s[row] = switch (lit) {

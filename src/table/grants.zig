@@ -39,6 +39,7 @@ pub fn load(allocator: std.mem.Allocator, t: Transport, warehouse: []const u8) !
     var source = vfs.FileSource.openLocation(t, path) catch return &.{};
     defer source.close();
     const json_text = source.readAll(allocator) catch return &.{};
+    defer allocator.free(json_text);
     return parse(allocator, json_text);
 }
 
@@ -52,30 +53,33 @@ pub fn grant(
     who: []const u8,
     policy: Policy,
 ) !void {
-    var http: std.http.Client = .{ .allocator = allocator, .io = io };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var http: std.http.Client = .{ .allocator = a, .io = io };
     defer http.deinit();
-    const t = Transport{ .allocator = allocator, .io = io, .http = &http };
-    const cur = try load(allocator, t, warehouse);
+    const t = Transport{ .allocator = a, .io = io, .http = &http };
+    const cur = try load(a, t, warehouse);
     for (cur) |*g| {
         if (!same(g.*, namespace, name, privilege, who)) continue;
-        g.filter = try allocator.dupe(u8, policy.filter);
-        g.mask_column = try allocator.dupe(u8, policy.mask_column);
-        g.mask_value = try allocator.dupe(u8, policy.mask_value);
-        try save(allocator, io, warehouse, cur);
+        g.filter = try a.dupe(u8, policy.filter);
+        g.mask_column = try a.dupe(u8, policy.mask_column);
+        g.mask_value = try a.dupe(u8, policy.mask_value);
+        try save(a, io, warehouse, cur);
         return;
     }
-    const next = try allocator.alloc(Grant, cur.len + 1);
+    const next = try a.alloc(Grant, cur.len + 1);
     @memcpy(next[0..cur.len], cur);
     next[cur.len] = .{
-        .namespace = try allocator.dupe(u8, namespace),
-        .name = try allocator.dupe(u8, name),
+        .namespace = try a.dupe(u8, namespace),
+        .name = try a.dupe(u8, name),
         .privilege = privilege,
-        .principal = try allocator.dupe(u8, who),
-        .filter = try allocator.dupe(u8, policy.filter),
-        .mask_column = try allocator.dupe(u8, policy.mask_column),
-        .mask_value = try allocator.dupe(u8, policy.mask_value),
+        .principal = try a.dupe(u8, who),
+        .filter = try a.dupe(u8, policy.filter),
+        .mask_column = try a.dupe(u8, policy.mask_column),
+        .mask_value = try a.dupe(u8, policy.mask_value),
     };
-    try save(allocator, io, warehouse, next);
+    try save(a, io, warehouse, next);
 }
 
 pub fn revoke(
@@ -87,16 +91,19 @@ pub fn revoke(
     privilege: Privilege,
     who: []const u8,
 ) !void {
-    var http: std.http.Client = .{ .allocator = allocator, .io = io };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var http: std.http.Client = .{ .allocator = a, .io = io };
     defer http.deinit();
-    const t = Transport{ .allocator = allocator, .io = io, .http = &http };
-    const cur = try load(allocator, t, warehouse);
+    const t = Transport{ .allocator = a, .io = io, .http = &http };
+    const cur = try load(a, t, warehouse);
     var keep: std.ArrayList(Grant) = .empty;
     for (cur) |g| {
         if (same(g, namespace, name, privilege, who)) continue;
-        try keep.append(allocator, g);
+        try keep.append(a, g);
     }
-    try save(allocator, io, warehouse, keep.items);
+    try save(a, io, warehouse, keep.items);
 }
 
 pub fn allows(items: []const Grant, namespace: []const u8, name: []const u8, write: bool, who: []const u8) bool {
@@ -197,7 +204,19 @@ fn parse(allocator: std.mem.Allocator, json_text: []const u8) ![]Grant {
             .mask_value = try allocator.dupe(u8, jsonStr(obj, "mask_value")),
         });
     }
-    return out.items;
+    return out.toOwnedSlice(allocator);
+}
+
+fn freeGrants(allocator: std.mem.Allocator, items: []Grant) void {
+    for (items) |g| {
+        allocator.free(g.namespace);
+        allocator.free(g.name);
+        allocator.free(g.principal);
+        if (g.filter.len > 0) allocator.free(g.filter);
+        if (g.mask_column.len > 0) allocator.free(g.mask_column);
+        if (g.mask_value.len > 0) allocator.free(g.mask_value);
+    }
+    allocator.free(items);
 }
 
 fn save(allocator: std.mem.Allocator, io: std.Io, warehouse: []const u8, items: []const Grant) !void {
@@ -229,7 +248,9 @@ fn save(allocator: std.mem.Allocator, io: std.Io, warehouse: []const u8, items: 
     try buf.appendSlice(allocator, "]}");
     const path = try filePath(allocator, warehouse);
     defer allocator.free(path);
-    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{
+        .permissions = std.Io.File.Permissions.fromMode(0o600),
+    });
     defer file.close(io);
     var wbuf: [1024]u8 = undefined;
     var writer = file.writer(io, &wbuf);
@@ -267,6 +288,7 @@ test "grant file roundtrip" {
     try grant(gpa, io, root, "sales", "orders", .select, principal, .{});
     try grant(gpa, io, root, "sales", "orders", .all, principal, .{});
     const loaded = try load(gpa, t, root);
+    defer freeGrants(gpa, loaded);
     try std.testing.expectEqual(@as(usize, 2), loaded.len);
     try std.testing.expect(allows(loaded, "sales", "orders", false, principal));
     try std.testing.expect(allows(loaded, "sales", "orders", true, principal));
@@ -274,6 +296,7 @@ test "grant file roundtrip" {
     try std.testing.expect(!allows(loaded, "sales", "other", false, principal));
     try revoke(gpa, io, root, "sales", "orders", .all, principal);
     const left = try load(gpa, t, root);
+    defer freeGrants(gpa, left);
     try std.testing.expect(allows(left, "sales", "orders", false, principal));
     try std.testing.expect(!allows(left, "sales", "orders", true, principal));
 }

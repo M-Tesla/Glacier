@@ -833,6 +833,22 @@ fn decodeBound(allocator: std.mem.Allocator, type_name: []const u8, bytes: []con
 /// If the table was copied (Hadoop warehouse moved, S3 prefix rewritten),
 /// absolute paths in manifests still start with `metadata.location`. Swap that
 /// prefix for the directory we actually opened.
+fn hasDotDot(s: []const u8) bool {
+    var it = std.mem.splitAny(u8, s, "/\\");
+    while (it.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return true;
+    }
+    return false;
+}
+
+fn underPrefix(path: []const u8, root: []const u8) bool {
+    if (root.len == 0 or path.len < root.len) return false;
+    if (!std.mem.startsWith(u8, path, root)) return false;
+    if (path.len == root.len) return true;
+    const c = path[root.len];
+    return c == '/' or c == '\\';
+}
+
 pub fn relocatePath(allocator: std.mem.Allocator, table_dir: []const u8, location: []const u8, listed: []const u8) ![]u8 {
     const loc = std.mem.trimEnd(u8, stripFileUrl(location), "/");
     const dir = std.mem.trimEnd(u8, stripFileUrl(table_dir), "/");
@@ -853,7 +869,14 @@ fn resolveListedPath(
     location: []const u8,
     listed: []const u8,
 ) ![]u8 {
-    return relocatePath(allocator, table_dir, location, listed);
+    if (hasDotDot(listed)) return error.InvalidMetadata;
+    const path = try relocatePath(allocator, table_dir, location, listed);
+    const dir = std.mem.trimEnd(u8, stripFileUrl(table_dir), "/");
+    const loc = std.mem.trimEnd(u8, stripFileUrl(location), "/");
+    const loc_inside = underPrefix(loc, dir) or std.mem.eql(u8, loc, dir);
+    if (underPrefix(path, dir) or (loc_inside and underPrefix(path, loc))) return path;
+    allocator.free(path);
+    return error.InvalidMetadata;
 }
 
 /// Hadoop / REST table root: `metadata/version-hint.text` or `v1.metadata.json`.
@@ -1056,8 +1079,28 @@ fn nextHintVersion(allocator: std.mem.Allocator, t: Transport, table_dir: []cons
     const hint_path = vfs.joinLocation(allocator, table_dir, "metadata/version-hint.text") catch return 1;
     const text = readLocation(allocator, t, hint_path) catch return 1;
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    const n = std.fmt.parseInt(i32, trimmed, 10) catch return 1;
-    return n + 1;
+    var n = std.fmt.parseInt(i32, trimmed, 10) catch return 1;
+    n += 1;
+    if (std.mem.indexOf(u8, table_dir, "://") != null) return n;
+    var guard: u8 = 0;
+    while (guard < 64) : (guard += 1) {
+        const meta = std.fmt.allocPrint(allocator, "{s}/metadata/v{d}.metadata.json", .{ table_dir, n }) catch return n;
+        defer allocator.free(meta);
+        _ = std.Io.Dir.cwd().statFile(t.io, meta, .{}) catch return n;
+        n += 1;
+    }
+    return n;
+}
+
+fn freshSnapshotId(table: Table, io: std.Io) !i64 {
+    var id: i64 = nowMs(io);
+    if (id <= 0) id = 1;
+    var n: u16 = 0;
+    while (table.metadata.snapshotById(id) != null) : (n += 1) {
+        if (n == 4096) return error.InvalidMetadata;
+        id += 1;
+    }
+    return id;
 }
 
 fn partitionFieldName(allocator: std.mem.Allocator, column: []const u8, transform: []const u8) ![]const u8 {
@@ -1185,7 +1228,10 @@ fn writeMetadataFile(
             return;
         }
     }
-    try writeText(io, path, buf.items);
+    vfs.writeAtomic(io, path, buf.items, true) catch |err| switch (err) {
+        error.PathAlreadyExists => return error.CommitConflict,
+        else => return err,
+    };
 }
 
 fn vfs_is_object(path: []const u8) bool {
@@ -1489,9 +1535,7 @@ pub fn appendMix(
         try std.Io.Dir.cwd().createDirPath(t.io, try std.fs.path.join(allocator, &.{ table_dir, "data" }));
     }
 
-    var snap_id: i64 = nowMs(t.io);
-    if (snap_id <= 0) snap_id = 1;
-    if (table.metadata.snapshotById(snap_id) != null) snap_id += 1;
+    const snap_id = try freshSnapshotId(table, t.io);
     const seq: i64 = if (table.metadata.currentSnapshot()) |s| s.sequence_number + 1 else 1;
     const uniq: usize = @intFromPtr(table.dir.ptr);
 
@@ -1560,9 +1604,7 @@ pub fn replaceWithBatch(
         try std.Io.Dir.cwd().createDirPath(t.io, try std.fs.path.join(allocator, &.{ table_dir, "data" }));
     }
 
-    var snap_id: i64 = nowMs(t.io);
-    if (snap_id <= 0) snap_id = 1;
-    if (table.metadata.snapshotById(snap_id) != null) snap_id += 1;
+    const snap_id = try freshSnapshotId(table, t.io);
     const seq: i64 = if (table.metadata.currentSnapshot()) |s| s.sequence_number + 1 else 1;
     const uniq: usize = @intFromPtr(table.dir.ptr);
 
@@ -1910,10 +1952,25 @@ pub fn expireOldSnapshots(allocator: std.mem.Allocator, t: Transport, table: Tab
     }
 }
 
-fn rememberBase(set: *std.StringHashMapUnmanaged(void), allocator: std.mem.Allocator, path: []const u8) !void {
-    const base = std.fs.path.basename(path);
-    if (set.get(base) != null) return;
-    try set.put(allocator, try allocator.dupe(u8, base), {});
+fn remember(set: *std.StringHashMapUnmanaged(void), allocator: std.mem.Allocator, path: []const u8) !void {
+    if (path.len == 0 or set.get(path) != null) return;
+    try set.put(allocator, try allocator.dupe(u8, path), {});
+}
+
+fn rememberListed(
+    set: *std.StringHashMapUnmanaged(void),
+    allocator: std.mem.Allocator,
+    table_dir: []const u8,
+    location: []const u8,
+    listed: []const u8,
+) !void {
+    if (resolveListedPath(allocator, table_dir, location, listed)) |resolved| {
+        try remember(set, allocator, resolved);
+    } else |_| {}
+    if (std.mem.indexOf(u8, listed, "://") == null and !std.fs.path.isAbsolute(listed) and !hasDotDot(listed)) {
+        const local = std.fs.path.join(allocator, &.{ table_dir, listed }) catch return;
+        try remember(set, allocator, local);
+    }
 }
 
 fn appendLocalFiles(
@@ -1943,19 +2000,20 @@ pub fn orphanFiles(allocator: std.mem.Allocator, t: Transport, table_dir_in: []c
     const table_dir = stripFileUrl(table_dir_in);
     const table = try openTable(allocator, t, table_dir);
     var refs: std.StringHashMapUnmanaged(void) = .empty;
-    try rememberBase(&refs, allocator, "version-hint.text");
+    const hint_path = try vfs.joinLocation(allocator, table_dir, "metadata/version-hint.text");
+    try remember(&refs, allocator, hint_path);
     if (metadataJsonPath(allocator, t, table_dir)) |meta| {
-        try rememberBase(&refs, allocator, meta);
+        try remember(&refs, allocator, meta);
     } else |_| {}
     for (table.metadata.snapshots) |snap| {
-        try rememberBase(&refs, allocator, snap.manifest_list);
+        try rememberListed(&refs, allocator, table_dir, table.metadata.location, snap.manifest_list);
         const loaded = try loadSnapshotFiles(allocator, t, table_dir, table.metadata, .{ .snapshot = snap.snapshot_id });
-        for (loaded.data) |f| try rememberBase(&refs, allocator, f.path);
-        for (loaded.deletes) |f| try rememberBase(&refs, allocator, f.path);
+        for (loaded.data) |f| try rememberListed(&refs, allocator, table_dir, table.metadata.location, f.path);
+        for (loaded.deletes) |f| try rememberListed(&refs, allocator, table_dir, table.metadata.location, f.path);
         const list_path = try resolveListedPath(allocator, table_dir, table.metadata.location, snap.manifest_list);
         const list_buf = try readLocation(allocator, t, list_path);
         const mans = try avro.collectStringField(allocator, list_buf, "manifest_path");
-        for (mans) |m| try rememberBase(&refs, allocator, m);
+        for (mans) |m| try rememberListed(&refs, allocator, table_dir, table.metadata.location, m);
     }
     var found: std.ArrayList([]u8) = .empty;
     if (aws.isObject(table_dir)) {
@@ -1970,10 +2028,12 @@ pub fn orphanFiles(allocator: std.mem.Allocator, t: Transport, table_dir_in: []c
         try appendLocalFiles(allocator, t.io, table_dir, "metadata", &found);
     }
     var orphans: std.ArrayList([]u8) = .empty;
+    const root = std.mem.trimEnd(u8, table_dir, "/");
     for (found.items) |abs| {
-        if (refs.get(std.fs.path.basename(abs)) != null) continue;
+        if (refs.get(abs) != null) continue;
+        if (!underPrefix(abs, root)) continue;
         try orphans.append(allocator, abs);
-        if (unlink) vfs.deleteLocation(t, abs) catch {};
+        if (unlink) try vfs.deleteLocation(t, abs);
     }
     return orphans.toOwnedSlice(allocator);
 }
@@ -2354,12 +2414,7 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
 }
 
 fn writeText(io: std.Io, path: []const u8, text: []const u8) !void {
-    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
-    defer file.close(io);
-    var buf: [1024]u8 = undefined;
-    var writer = file.writer(io, &buf);
-    try writer.interface.writeAll(text);
-    try writer.interface.flush();
+    try vfs.writeAtomic(io, path, text, false);
 }
 
 pub fn canSkipFile(file: DataFile, expr: *const sql.BoolExpr) bool {
@@ -2370,7 +2425,7 @@ fn mayMatch(file: DataFile, expr: *const sql.BoolExpr) bool {
     return switch (expr.*) {
         .cmp => |c| cmpMayMatch(file, c),
         .isnull => true,
-        .like, .in_list, .between, .in_query, .cmp_query, .exists => true,
+        .like, .in_list, .between, .in_query, .cmp_query, .exists, .@"not" => true,
         .@"and" => |b| mayMatch(file, b.left) and mayMatch(file, b.right),
         .@"or" => |b| mayMatch(file, b.left) or mayMatch(file, b.right),
     };
@@ -2387,7 +2442,7 @@ fn partitionMayMatch(file: DataFile, expr: *const sql.BoolExpr) bool {
     return switch (expr.*) {
         .cmp => |c| partitionCmpMayMatch(file, c),
         .in_list => |p| partitionInMayMatch(file, p),
-        .isnull, .like, .between, .in_query, .cmp_query, .exists => true,
+        .isnull, .like, .between, .in_query, .cmp_query, .exists, .@"not" => true,
         .@"and" => |b| partitionMayMatch(file, b.left) and partitionMayMatch(file, b.right),
         .@"or" => |b| partitionMayMatch(file, b.left) or partitionMayMatch(file, b.right),
     };

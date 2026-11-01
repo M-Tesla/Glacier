@@ -220,17 +220,20 @@ fn jsonString(allocator: std.mem.Allocator, text: []const u8, key: []const u8) !
 }
 
 fn jsonInt(text: []const u8, key: []const u8) ?i64 {
-    var buf: [256]u8 = undefined;
-    const needle = std.fmt.bufPrint(&buf, "\"{s}\":", .{key}) catch return null;
-    const at = std.mem.indexOf(u8, text, needle) orelse return null;
-    var i = at + needle.len;
-    while (i < text.len and (text[i] == ' ' or text[i] == '\n')) i += 1;
-    var j = i;
-    if (j < text.len and text[j] == '-') j += 1;
-    const start = j;
-    while (j < text.len and text[j] >= '0' and text[j] <= '9') j += 1;
-    if (j == start) return null;
-    return std.fmt.parseInt(i64, text[i..j], 10) catch null;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const parsed = json.parseFromSlice(json.Value, arena.allocator(), text, .{ .allocate = .alloc_always }) catch return null;
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |o| o,
+        else => return null,
+    };
+    const v = root.get(key) orelse return null;
+    return switch (v) {
+        .integer => |n| n,
+        .number_string => |s| std.fmt.parseInt(i64, s, 10) catch null,
+        else => null,
+    };
 }
 
 fn b64urlDecode(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
@@ -245,9 +248,14 @@ fn b64urlDecode(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
 }
 
 fn tokenMatch(a: []const u8, b: []const u8) bool {
-    if (a.len != b.len) return false;
-    var diff: u8 = 0;
-    for (a, b) |x, y| diff |= x ^ y;
+    const n = @max(a.len, b.len);
+    var diff: u8 = if (a.len == b.len) 0 else 1;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const x: u8 = if (i < a.len) a[i] else 0;
+        const y: u8 = if (i < b.len) b[i] else 0;
+        diff |= x ^ y;
+    }
     return diff == 0;
 }
 

@@ -1887,6 +1887,17 @@ typedef struct carquet_batch_reader_config {
      * Default: NULL (batch reader creates its own pool)
      */
     carquet_thread_pool_t* thread_pool;
+
+    /**
+     * Dictionary columns with a known zero null count come back as a
+     * histogram of indices, not one index per row. The histogram grows with
+     * the dictionary, up to 1<<20 entries. A PLAIN byte-array page in the
+     * same chunk is copied aside and read with
+     * carquet_row_batch_column_plain().
+     * Only valid together with preserve_dictionaries, and only for a scan
+     * that sums those indices. Default: false.
+     */
+    bool sum_dictionaries;
 } carquet_batch_reader_config_t;
 
 /**
@@ -2103,6 +2114,27 @@ carquet_status_t carquet_row_batch_column_dictionary(
     const uint32_t** dictionary_offsets);
 
 /**
+ * Nonzero when this preserved dictionary column holds a histogram of
+ * dictionary indices (length dictionary_count) instead of one index per row.
+ * num_values from carquet_row_batch_column_dictionary is still the row count.
+ */
+CARQUET_API int carquet_row_batch_column_histogram(
+    const carquet_row_batch_t* batch,
+    int32_t column_index);
+
+/**
+ * PLAIN byte-array values copied out of a dictionary chunk that also has
+ * dictionary-encoded pages. `blob` is length-prefixed (u32le + bytes) and
+ * holds `nrows` values. Returns 0 when this column has no such pages.
+ */
+CARQUET_API int carquet_row_batch_column_plain(
+    const carquet_row_batch_t* batch,
+    int32_t column_index,
+    const uint8_t** blob,
+    int64_t* nbytes,
+    int64_t* nrows);
+
+/**
  * @brief Access a repeated (LIST / MAP-leaf) column as an Arrow List<T>.
  *
  * When a projected column is repeated (`max_rep_level == 1`), the batch reader
@@ -2191,6 +2223,8 @@ typedef struct carquet_column_statistics {
     const void* max_value;      /**< Maximum value (type depends on column) */
     int32_t min_value_size;     /**< Size of min_value in bytes */
     int32_t max_value_size;     /**< Size of max_value in bytes */
+    bool is_min_value_exact;    /**< True only when the file says min_value is exact */
+    bool is_max_value_exact;    /**< True only when the file says max_value is exact */
 } carquet_column_statistics_t;
 
 /**
@@ -3194,6 +3228,14 @@ carquet_status_t carquet_batch_reader_set_row_range(
     carquet_batch_reader_t* reader,
     int64_t offset,
     int64_t limit);
+
+/* Count a PLAIN byte-array page while its bytes are still the decode buffer.
+ * `data` is length-prefixed (u32le + bytes) and holds `nvalues` values.
+ * The callback runs on the reader thread. NULL clears it. */
+CARQUET_API void carquet_batch_reader_set_plain_page(
+    carquet_batch_reader_t* reader,
+    void (*fn)(const uint8_t* data, size_t size, int32_t nvalues, void* ctx),
+    void* ctx);
 
 /* ============================================================================
  * Key-Value Metadata API

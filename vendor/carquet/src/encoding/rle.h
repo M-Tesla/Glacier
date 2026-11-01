@@ -205,6 +205,30 @@ int64_t carquet_rle_decode_all(
     uint32_t* output,
     int64_t max_values);
 
+/* Unpack value indices and add dict[value_index] into sums[keys[i]] immediately.
+ * Returns values consumed, or -1 when an index is out of range. */
+int64_t carquet_rle_scatter_f64(
+    const uint8_t* input,
+    size_t input_size,
+    int bit_width,
+    const uint32_t* keys,
+    const uint8_t* dict,
+    int32_t ndict,
+    int dict_width,
+    double* sums,
+    uint64_t* counts,
+    uint32_t nslots,
+    int64_t max_values);
+
+/* Add each decoded index into counts[index]. Returns values consumed, or -1. */
+int64_t carquet_rle_count_all(
+    const uint8_t* input,
+    size_t input_size,
+    int bit_width,
+    uint32_t* counts,
+    int32_t ncounts,
+    int64_t max_values);
+
 /**
  * Decode RLE values directly to int16 (for levels).
  */

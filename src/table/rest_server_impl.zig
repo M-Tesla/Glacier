@@ -6,6 +6,7 @@ const glacier_catalog = @import("glacier_catalog.zig");
 const grants = @import("grants.zig");
 const jwt = @import("jwt.zig");
 const vfs = @import("../vfs/source.zig");
+const idle = @import("idle.zig");
 
 const net = std.Io.net;
 const http = std.http;
@@ -25,9 +26,9 @@ pub const Handle = struct {
     token: ?[]u8 = null,
     /// One OIDC/JWT provider. Not owned. `sub` is the GRANT principal.
     keys: ?*const jwt.Set = null,
-    /// Principal for the request in progress. Points at the request arena or `bearer`.
-    who: []const u8 = "",
     closed: bool = false,
+    busy: std.atomic.Value(u32) = .init(0),
+    peers: idle.PeerGate = .{},
 
     pub fn port(self: Handle) u16 {
         return self.server.socket.address.getPort();
@@ -159,22 +160,49 @@ pub fn run(
         h.warehouse,
     });
     try out.flush();
+    if (!isLoopback(h.server.socket.address) and h.token == null and h.keys == null) return error.TokenRequired;
     try serveLoop(&h);
 }
 
-pub fn serveLoop(self: *Handle) std.Io.Cancelable!void {
+pub fn serveLoop(self: *Handle) !void {
+    if (!isLoopback(self.server.socket.address) and self.token == null and self.keys == null)
+        return error.TokenRequired;
+    var jobs: std.Io.Group = .init;
+    defer jobs.cancel(self.io);
     while (true) {
         const stream = self.server.accept(self.io) catch |err| switch (err) {
             error.Canceled, error.SocketNotListening => return,
             else => continue,
         };
-        serveConn(self, stream);
+        if (self.busy.load(.acquire) >= 64) {
+            var copy = stream;
+            copy.close(self.io);
+            continue;
+        }
+        const ticket = self.peers.admit(@intCast(stream.socket.handle)) orelse {
+            var copy = stream;
+            copy.close(self.io);
+            continue;
+        };
+        _ = self.busy.fetchAdd(1, .monotonic);
+        jobs.concurrent(self.io, serveConnJob, .{ self, stream, ticket }) catch {
+            serveConn(self, stream, ticket);
+            _ = self.busy.fetchSub(1, .monotonic);
+        };
     }
 }
 
-fn serveConn(self: *Handle, stream: net.Stream) void {
+fn serveConnJob(self: *Handle, stream: net.Stream, ticket: idle.Ticket) std.Io.Cancelable!void {
+    defer _ = self.busy.fetchSub(1, .monotonic);
+    serveConn(self, stream, ticket);
+}
+
+fn serveConn(self: *Handle, stream: net.Stream, ticket: idle.Ticket) void {
+    defer self.peers.release(ticket);
+    var guard = idle.Guard.arm(@intCast(stream.socket.handle));
+    defer guard.disarm();
     if (self.tls) |ctx| {
-        serveConnTls(self, stream, ctx);
+        serveConnTls(self, stream, ctx, &guard);
         return;
     }
     const io = self.io;
@@ -189,6 +217,7 @@ fn serveConn(self: *Handle, stream: net.Stream) void {
     var server: http.Server = .init(&connection_reader.interface, &connection_writer.interface);
     while (true) {
         var request = server.receiveHead() catch return;
+        guard.disarm();
         handleRequest(self, &request) catch {
             request.respond(
                 "{\"error\":{\"message\":\"internal\",\"type\":\"InternalServerError\"}}",
@@ -219,7 +248,7 @@ fn httpReady(buf: []const u8) bool {
     return buf.len >= sep + 4 + len;
 }
 
-fn serveConnTls(self: *Handle, stream: net.Stream, ctx: *anyopaque) void {
+fn serveConnTls(self: *Handle, stream: net.Stream, ctx: *anyopaque, guard: *idle.Guard) void {
     const io = self.io;
     defer {
         var copy = stream;
@@ -237,6 +266,7 @@ fn serveConnTls(self: *Handle, stream: net.Stream, ctx: *anyopaque) void {
         if (httpReady(req.items)) break;
     }
     if (!httpReady(req.items)) return;
+    guard.disarm();
     var reader = std.Io.Reader.fixed(req.items);
     var aw: std.Io.Writer.Allocating = .init(self.gpa);
     defer aw.deinit();
@@ -270,9 +300,9 @@ fn handleRequest(self: *Handle, request: *http.Server.Request) !void {
     const q = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
     const path = std.mem.trimEnd(u8, target[0..q], "/");
     const method = request.head.method;
-    if (!bearerOk(self, request, a)) {
+    const who = principal(self, request, a) orelse {
         return sendErrA(a, request, .unauthorized, "NotAuthorizedException", "missing or invalid bearer token");
-    }
+    };
     const body = try readBody(request, a);
 
     var parts: std.ArrayList([]const u8) = .empty;
@@ -284,22 +314,25 @@ fn handleRequest(self: *Handle, request: *http.Server.Request) !void {
         return sendJson(request, .ok, try configJson(a, self.warehouse));
     }
     if (method == .GET and segs.len == 3 and eql(segs[1], "v1") and eql(segs[2], "namespaces")) {
-        return sendJson(request, .ok, try listNamespacesJson(self, a));
+        return sendJson(request, .ok, try listNamespacesJson(self, a, who));
     }
     if (method == .POST and segs.len == 3 and eql(segs[1], "v1") and eql(segs[2], "namespaces")) {
         return postNamespace(self, a, request, body);
     }
     if (segs.len == 5 and eql(segs[1], "v1") and eql(segs[2], "namespaces") and eql(segs[4], "tables")) {
-        const ns = try decodeNs(a, segs[3]);
-        if (method == .GET) return sendJson(request, .ok, try listTablesJson(self, a, ns));
+        const ns = decodeNs(a, segs[3]) catch
+            return sendErrA(a, request, .bad_request, "BadRequestException", "namespace");
+        if (method == .GET) return sendJson(request, .ok, try listTablesJson(self, a, ns, who));
         if (method == .POST) return postTable(self, a, request, ns, body);
     }
     if (segs.len == 6 and eql(segs[1], "v1") and eql(segs[2], "namespaces") and eql(segs[4], "tables")) {
-        const ns = try decodeNs(a, segs[3]);
-        const name = try decodeNs(a, segs[5]);
-        if (method == .GET) return getTable(self, a, request, ns, name);
-        if (method == .POST) return commitTable(self, a, request, ns, name, body);
-        if (method == .DELETE) return deleteTable(self, a, request, ns, name);
+        const ns = decodeNs(a, segs[3]) catch
+            return sendErrA(a, request, .bad_request, "BadRequestException", "namespace");
+        const name = decodeNs(a, segs[5]) catch
+            return sendErrA(a, request, .bad_request, "BadRequestException", "table");
+        if (method == .GET) return getTable(self, a, request, ns, name, who);
+        if (method == .POST) return commitTable(self, a, request, ns, name, body, who);
+        if (method == .DELETE) return deleteTable(self, a, request, ns, name, who);
     }
     return sendErrA(a, request, .not_found, "NoSuchTableException", "not found");
 }
@@ -308,16 +341,13 @@ fn gated(self: *const Handle) bool {
     return self.token != null or self.keys != null;
 }
 
-fn bearerOk(self: *Handle, request: *http.Server.Request, a: std.mem.Allocator) bool {
-    if (!gated(self)) {
-        self.who = "";
-        return true;
-    }
-    const raw = authorizationToken(request) orelse return false;
+/// Principal for this request only. `null` rejects the call. The slice lives in
+/// the request arena (or is a static literal) and must not be stored on `Handle`.
+fn principal(self: *Handle, request: *http.Server.Request, a: std.mem.Allocator) ?[]const u8 {
+    if (!gated(self)) return "";
+    const raw = authorizationToken(request) orelse return null;
     const now = std.Io.Timestamp.now(self.io, .real).toSeconds();
-    const who = jwt.identify(a, self.token, self.keys, raw, now) catch return false;
-    self.who = who;
-    return true;
+    return jwt.identify(a, self.token, self.keys, raw, now) catch null;
 }
 
 fn authorizationToken(request: *http.Server.Request) ?[]const u8 {
@@ -395,7 +425,7 @@ fn hasRowPolicy(gs: []const grants.Grant, ns: []const u8, name: []const u8, who:
     return policy.filter.len > 0 or policy.mask_column.len > 0;
 }
 
-fn listNamespacesJson(self: *Handle, a: std.mem.Allocator) ![]u8 {
+fn listNamespacesJson(self: *Handle, a: std.mem.Allocator, who: []const u8) ![]u8 {
     var http_client: std.http.Client = .{ .allocator = self.gpa, .io = self.io };
     defer http_client.deinit();
     const t = vfs.Transport{ .allocator = self.gpa, .io = self.io, .http = &http_client };
@@ -405,7 +435,7 @@ fn listNamespacesJson(self: *Handle, a: std.mem.Allocator) ![]u8 {
     try buf.appendSlice(a, "{\"namespaces\":[");
     var n: usize = 0;
     for (nss) |ns| {
-        if (gated(self) and !grants.namespaceVisible(gs, ns, self.who)) continue;
+        if (gated(self) and !grants.namespaceVisible(gs, ns, who)) continue;
         if (n > 0) try buf.append(a, ',');
         n += 1;
         try appendNsArray(&buf, a, ns);
@@ -414,7 +444,7 @@ fn listNamespacesJson(self: *Handle, a: std.mem.Allocator) ![]u8 {
     return buf.items;
 }
 
-fn listTablesJson(self: *Handle, a: std.mem.Allocator, ns: []const u8) ![]u8 {
+fn listTablesJson(self: *Handle, a: std.mem.Allocator, ns: []const u8, who: []const u8) ![]u8 {
     var http_client: std.http.Client = .{ .allocator = self.gpa, .io = self.io };
     defer http_client.deinit();
     const t = vfs.Transport{ .allocator = self.gpa, .io = self.io, .http = &http_client };
@@ -424,7 +454,7 @@ fn listTablesJson(self: *Handle, a: std.mem.Allocator, ns: []const u8) ![]u8 {
     try buf.appendSlice(a, "{\"identifiers\":[");
     var n: usize = 0;
     for (tables) |tbl| {
-        if (gated(self) and !grants.allows(gs, tbl.namespace, tbl.name, false, self.who)) continue;
+        if (gated(self) and !grants.allows(gs, tbl.namespace, tbl.name, false, who)) continue;
         if (n > 0) try buf.append(a, ',');
         n += 1;
         try buf.appendSlice(a, "{\"namespace\":");
@@ -449,7 +479,7 @@ fn postNamespace(
         .object => |obj| try nsFromValue(a, obj.get("namespace") orelse .null),
         else => "",
     };
-    if (ns.len == 0) return sendErrA(a, request, .bad_request, "BadRequestException", "namespace");
+    if (ns.len == 0 or !vfs.identSafe(ns)) return sendErrA(a, request, .bad_request, "BadRequestException", "namespace");
     if (gated(self)) return forbid(a, request);
     try glacier_catalog.addNamespace(a, self.io, self.warehouse, ns);
     var buf: std.ArrayList(u8) = .empty;
@@ -510,11 +540,12 @@ fn getTable(
     request: *http.Server.Request,
     ns: []const u8,
     name: []const u8,
+    who: []const u8,
 ) !void {
     if (gated(self)) {
         const gs = try bearerGrants(self, a);
-        if (!grants.allows(gs, ns, name, false, self.who)) return forbid(a, request);
-        if (hasRowPolicy(gs, ns, name, self.who)) return queryOnly(a, request);
+        if (!grants.allows(gs, ns, name, false, who)) return forbid(a, request);
+        if (hasRowPolicy(gs, ns, name, who)) return queryOnly(a, request);
     }
     const load = try loadTableJson(self, a, ns, name) orelse
         return sendErrA(a, request, .not_found, "NoSuchTableException", "no such table");
@@ -527,10 +558,11 @@ fn deleteTable(
     request: *http.Server.Request,
     ns: []const u8,
     name: []const u8,
+    who: []const u8,
 ) !void {
     if (gated(self)) {
         const gs = try bearerGrants(self, a);
-        if (!grants.allows(gs, ns, name, true, self.who)) return forbid(a, request);
+        if (!grants.allows(gs, ns, name, true, who)) return forbid(a, request);
     }
     _ = glacier_catalog.dropTable(a, self.io, self.warehouse, ns, name) catch |err| switch (err) {
         error.TableNotFound => return sendErrA(a, request, .not_found, "NoSuchTableException", "no such table"),
@@ -549,11 +581,12 @@ fn commitTable(
     ns: []const u8,
     name: []const u8,
     body: []const u8,
+    who: []const u8,
 ) !void {
     if (gated(self)) {
         const gs = try bearerGrants(self, a);
-        if (!grants.allows(gs, ns, name, true, self.who)) return forbid(a, request);
-        if (hasRowPolicy(gs, ns, name, self.who)) return queryOnly(a, request);
+        if (!grants.allows(gs, ns, name, true, who)) return forbid(a, request);
+        if (hasRowPolicy(gs, ns, name, who)) return queryOnly(a, request);
     }
     var http_client: std.http.Client = .{ .allocator = self.gpa, .io = self.io };
     defer http_client.deinit();
@@ -613,7 +646,10 @@ fn commitTable(
 
     const next = try nextHint(a, t, loc);
     const out_json = try json.Stringify.valueAlloc(a, meta, .{});
-    try writeMetaVersion(a, self.io, loc, next, out_json);
+    writeMetaVersion(a, self.io, loc, next, out_json) catch |err| switch (err) {
+        error.CommitConflict => return sendErrA(a, request, .conflict, "CommitConflictException", "conflict"),
+        else => return err,
+    };
     const load = try loadTableJson(self, a, ns, name) orelse
         return sendErrA(a, request, .internal_server_error, "InternalServerError", "commit");
     try sendJson(request, .ok, load);
@@ -785,8 +821,16 @@ fn nextHint(allocator: std.mem.Allocator, t: vfs.Transport, table_dir: []const u
     const hint_path = vfs.joinLocation(allocator, table_dir, "metadata/version-hint.text") catch return 1;
     const text = readText(allocator, t, hint_path) catch return 1;
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    const n = std.fmt.parseInt(i32, trimmed, 10) catch return 1;
-    return n + 1;
+    var n = std.fmt.parseInt(i32, trimmed, 10) catch return 1;
+    n += 1;
+    var guard: u8 = 0;
+    while (guard < 64) : (guard += 1) {
+        const meta = std.fmt.allocPrint(allocator, "{s}/metadata/v{d}.metadata.json", .{ table_dir, n }) catch return n;
+        defer allocator.free(meta);
+        _ = std.Io.Dir.cwd().statFile(t.io, meta, .{}) catch return n;
+        n += 1;
+    }
+    return n;
 }
 
 fn writeMetaVersion(
@@ -798,18 +842,16 @@ fn writeMetaVersion(
 ) !void {
     try std.Io.Dir.cwd().createDirPath(io, try std.fs.path.join(allocator, &.{ table_dir, "metadata" }));
     const meta_path = try std.fmt.allocPrint(allocator, "{s}/metadata/v{d}.metadata.json", .{ table_dir, ver });
-    try writeText(io, meta_path, json_text);
+    vfs.writeAtomic(io, meta_path, json_text, true) catch |err| switch (err) {
+        error.PathAlreadyExists => return error.CommitConflict,
+        else => return err,
+    };
     const hint = try std.fmt.allocPrint(allocator, "{d}\n", .{ver});
     try writeText(io, try std.fmt.allocPrint(allocator, "{s}/metadata/version-hint.text", .{table_dir}), hint);
 }
 
 fn writeText(io: std.Io, path: []const u8, text: []const u8) !void {
-    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
-    defer file.close(io);
-    var buf: [1024]u8 = undefined;
-    var writer = file.writer(io, &buf);
-    try writer.interface.writeAll(text);
-    try writer.interface.flush();
+    try vfs.writeAtomic(io, path, text, false);
 }
 
 fn readText(allocator: std.mem.Allocator, t: vfs.Transport, path: []const u8) ![]u8 {
@@ -923,7 +965,12 @@ fn decodeNs(allocator: std.mem.Allocator, enc: []const u8) ![]u8 {
     for (decoded) |*c| {
         if (c.* == 0x1f) c.* = '.';
     }
-    return allocator.dupe(u8, decoded);
+    const out = try allocator.dupe(u8, decoded);
+    if (!vfs.identSafe(out)) {
+        allocator.free(out);
+        return error.InvalidSyntax;
+    }
+    return out;
 }
 
 fn appendNsArray(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, namespace: []const u8) !void {

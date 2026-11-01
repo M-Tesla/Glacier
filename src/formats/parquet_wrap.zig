@@ -25,6 +25,31 @@ pub const WriteCol = extern struct {
     n_rows: i64,
 };
 
+pub const StatBounds = extern struct {
+    has_min_max: i32,
+    min_exact: i32,
+    max_exact: i32,
+    has_null_count: i32,
+    null_count: i64,
+    num_values: i64,
+    min_len: i32,
+    max_len: i32,
+    min_ptr: ?[*]const u8,
+    max_ptr: ?[*]const u8,
+
+    pub fn minBytes(self: StatBounds) []const u8 {
+        if (self.min_len <= 0) return &.{};
+        const p = self.min_ptr orelse return &.{};
+        return p[0..@intCast(self.min_len)];
+    }
+
+    pub fn maxBytes(self: StatBounds) []const u8 {
+        if (self.max_len <= 0) return &.{};
+        const p = self.max_ptr orelse return &.{};
+        return p[0..@intCast(self.max_len)];
+    }
+};
+
 pub const ColStats = extern struct {
     has_min_max: i32,
     has_null_count: i32,
@@ -55,6 +80,11 @@ const c = struct {
         err_len: usize,
     ) ?*anyopaque;
     extern fn glacier_carquet_batch_set_row_range(br: ?*anyopaque, offset: i64, limit: i64) c_int;
+    extern fn glacier_carquet_batch_set_plain_page(
+        br: ?*anyopaque,
+        cb: ?*const fn ([*]const u8, usize, i32, ?*anyopaque) callconv(.c) void,
+        ctx: ?*anyopaque,
+    ) void;
     extern fn glacier_carquet_has_offset_index(reader: ?*anyopaque, row_group: i32, column: i32) c_int;
     extern fn glacier_carquet_column_repeats(reader: ?*anyopaque, column: i32) c_int;
     extern fn glacier_carquet_batch_next(br: ?*anyopaque, out_batch: *?*anyopaque) c_int;
@@ -86,6 +116,21 @@ const c = struct {
     extern fn glacier_carquet_column_type(reader: ?*anyopaque, index: i32) c_int;
     extern fn glacier_carquet_column_logical(reader: ?*anyopaque, index: i32, out: *LogicalC) c_int;
     extern fn glacier_carquet_column_stats(reader: ?*anyopaque, row_group: i32, column: i32, out: *ColStats) c_int;
+    extern fn glacier_carquet_column_bounds(reader: ?*anyopaque, row_group: i32, column: i32, out: *StatBounds) c_int;
+    extern fn glacier_carquet_copy_dict(reader: ?*anyopaque, row_group: i32, column: i32, out: *?[*]u8, nvalues: *i32, width: *i32) c_int;
+    extern fn glacier_carquet_group_scatter(
+        reader: ?*anyopaque,
+        row_group: i32,
+        key_col: i32,
+        val_col: i32,
+        key_dict: *?[*]u8,
+        key_n: *i32,
+        key_width: *i32,
+        sums: *?[*]f64,
+        counts: *?[*]u64,
+        nslots: *u32,
+    ) c_int;
+    extern fn glacier_carquet_free_buf(p: ?*anyopaque) void;
     extern fn glacier_carquet_read_i64_prefix(reader: ?*anyopaque, col: i32, out: [*]i64, max: i64) i64;
     extern fn glacier_carquet_write_i64_fixture(path: [*:0]const u8, compression: c_int) c_int;
     extern fn glacier_carquet_write_sales_fixture(path: [*:0]const u8) c_int;
@@ -134,9 +179,19 @@ const c = struct {
         batch_size: i32,
         hook: ?*RgHook,
         preserve_dict: i32,
+        threads: i32,
+        sum_dict: i32,
         err_buf: [*]u8,
         err_len: usize,
     ) ?*anyopaque;
+    extern fn glacier_carquet_rb_is_hist(batch: ?*anyopaque, index: i32) i32;
+    extern fn glacier_carquet_rb_plain(
+        batch: ?*anyopaque,
+        index: i32,
+        blob: *?[*]const u8,
+        nbytes: *i64,
+        nrows: *i64,
+    ) c_int;
     extern fn glacier_carquet_rb_column_dict(
         batch: ?*anyopaque,
         index: i32,
@@ -245,6 +300,13 @@ pub const Reader = struct {
         return out;
     }
 
+    pub fn columnBounds(self: Reader, row_group: i32, col: i32) !StatBounds {
+        var out: StatBounds = std.mem.zeroes(StatBounds);
+        if (c.glacier_carquet_column_bounds(self.handle, row_group, col, &out) != 0)
+            return error.ParquetStatsFailed;
+        return out;
+    }
+
     pub fn readI64Prefix(self: Reader, col: i32, out: []i64) i64 {
         if (out.len == 0) return 0;
         return c.glacier_carquet_read_i64_prefix(self.handle, col, out.ptr, @intCast(out.len));
@@ -278,6 +340,13 @@ pub const Reader = struct {
 
     /// `preserve_dict` keeps dictionary indices instead of expanding every row.
     pub fn openBatchFilteredEx(self: Reader, columns: []const i32, batch_size: i32, hook: ?*RgHook, preserve_dict: bool) !BatchReader {
+        return self.openBatchFilteredThread(columns, batch_size, hook, preserve_dict, false, false);
+    }
+
+    /// `caller_thread` decodes on this thread. The parallel aggregate already
+    /// owns one thread per row-group slice. `sum_dict` counts a small
+    /// dictionary instead of writing one index per row.
+    pub fn openBatchFilteredThread(self: Reader, columns: []const i32, batch_size: i32, hook: ?*RgHook, preserve_dict: bool, caller_thread: bool, sum_dict: bool) !BatchReader {
         var err_buf: [256]u8 = undefined;
         @memset(&err_buf, 0);
         const handle = c.glacier_carquet_batch_open_filter_ex(
@@ -287,6 +356,8 @@ pub const Reader = struct {
             batch_size,
             hook,
             if (preserve_dict) 1 else 0,
+            if (caller_thread) -1 else 0,
+            if (sum_dict) 1 else 0,
             &err_buf,
             err_buf.len,
         ) orelse {
@@ -308,6 +379,85 @@ pub fn rawColumnName(handle: *anyopaque, index: i32) ?[]const u8 {
 
 pub fn rawColumnType(handle: *anyopaque, index: i32) PhysicalType {
     return @enumFromInt(c.glacier_carquet_column_type(handle, index));
+}
+
+pub const FixedDict = struct {
+    ptr: [*]u8,
+    n: i32,
+    width: i32,
+
+    pub fn deinit(self: FixedDict) void {
+        c.glacier_carquet_free_buf(self.ptr);
+    }
+};
+
+pub const GroupSum = struct {
+    key: ?[*]u8 = null,
+    key_n: i32 = 0,
+    key_width: i32 = 0,
+    sums: ?[*]f64 = null,
+    counts: ?[*]u64 = null,
+    nslots: u32 = 0,
+
+    pub fn deinit(self: GroupSum) void {
+        if (self.key) |p| c.glacier_carquet_free_buf(p);
+        if (self.sums) |p| c.glacier_carquet_free_buf(p);
+        if (self.counts) |p| c.glacier_carquet_free_buf(p);
+    }
+};
+
+/// Null when this row group is not a dense integer-key, float-value dictionary pair.
+/// The sums are filled while the value indices are unpacked.
+pub fn groupScatter(handle: *anyopaque, row_group: i32, key_col: i32, val_col: i32) !?GroupSum {
+    var key: ?[*]u8 = null;
+    var key_n: i32 = 0;
+    var key_width: i32 = 0;
+    var sums: ?[*]f64 = null;
+    var counts: ?[*]u64 = null;
+    var nslots: u32 = 0;
+    const rc = c.glacier_carquet_group_scatter(
+        handle,
+        row_group,
+        key_col,
+        val_col,
+        &key,
+        &key_n,
+        &key_width,
+        &sums,
+        &counts,
+        &nslots,
+    );
+    const got = GroupSum{
+        .key = key,
+        .key_n = key_n,
+        .key_width = key_width,
+        .sums = sums,
+        .counts = counts,
+        .nslots = nslots,
+    };
+    if (rc == 1) {
+        got.deinit();
+        return null;
+    }
+    if (rc != 0 or (nslots > 0 and (key == null or sums == null or counts == null))) {
+        got.deinit();
+        return error.ParquetOpenFailed;
+    }
+    return got;
+}
+
+/// Null when this chunk has no fixed-width dictionary small enough to probe.
+pub fn loadFixedDict(handle: *anyopaque, row_group: i32, col: i32) !?FixedDict {
+    var ptr: ?[*]u8 = null;
+    var n: i32 = 0;
+    var width: i32 = 0;
+    const rc = c.glacier_carquet_copy_dict(handle, row_group, col, &ptr, &n, &width);
+    if (rc == 1) return null;
+    if (rc != 0 or ptr == null or n <= 0 or (width != 4 and width != 8)) {
+        if (ptr) |p| c.glacier_carquet_free_buf(p);
+        return error.ParquetOpenFailed;
+    }
+    return .{ .ptr = ptr.?, .n = n, .width = width };
 }
 
 pub fn rawColumnStats(handle: *anyopaque, row_group: i32, col: i32) !ColStats {
@@ -345,6 +495,9 @@ pub const RowBatch = struct {
         dict_ptr: [*]const u8,
         dict_count: i32,
         offsets: ?[*]const u32,
+        /// `indices` are counts of length `dict_count`. `nrows` is the batch.
+        histogram: bool = false,
+        nrows: i64 = 0,
     };
 
     /// Null when this projected column was materialized (plain, or dictionaries off).
@@ -369,13 +522,29 @@ pub const RowBatch = struct {
         const ip = indices orelse return null;
         const dp = dict orelse @as([*]const u8, @ptrCast(&.{}));
         const aligned: [*]const u32 = @ptrCast(@alignCast(ip));
+        const hist = c.glacier_carquet_rb_is_hist(self.ptr, index) != 0;
+        const nidx: usize = if (hist) @intCast(dict_count) else @intCast(n);
         return .{
-            .indices = if (n == 0) &.{} else aligned[0..@intCast(n)],
+            .indices = if (nidx == 0) &.{} else aligned[0..nidx],
             .nulls = nulls,
             .dict_ptr = dp,
             .dict_count = dict_count,
             .offsets = offsets,
+            .histogram = hist,
+            .nrows = n,
         };
+    }
+
+    pub fn plainBlob(self: RowBatch, index: i32) struct { bytes: []const u8, nrows: i64 } {
+        var blob: ?[*]const u8 = null;
+        var nbytes: i64 = 0;
+        var nrows: i64 = 0;
+        if (c.glacier_carquet_rb_plain(self.ptr, index, &blob, &nbytes, &nrows) != 0)
+            return .{ .bytes = &.{}, .nrows = 0 };
+        if (nrows < 0 or nbytes < 0) return .{ .bytes = &.{}, .nrows = 0 };
+        const n: usize = @intCast(nbytes);
+        const p = blob orelse return .{ .bytes = &.{}, .nrows = nrows };
+        return .{ .bytes = if (n == 0) &.{} else p[0..n], .nrows = nrows };
     }
 
     pub fn columnValues(self: RowBatch, index: i32) !struct { ptr: [*]const u8, n: i64, nulls: ?[*]const u8 } {
@@ -442,6 +611,10 @@ pub const BatchReader = struct {
             return error.ParquetOpenFailed;
     }
 
+    pub fn setPlainPage(self: *BatchReader, cb: ?*const fn ([*]const u8, usize, i32, ?*anyopaque) callconv(.c) void, ctx: ?*anyopaque) void {
+        c.glacier_carquet_batch_set_plain_page(self.handle, cb, ctx);
+    }
+
     pub fn next(self: *BatchReader) !?RowBatch {
         var out: ?*anyopaque = null;
         const rc = c.glacier_carquet_batch_next(self.handle, &out);
@@ -451,9 +624,9 @@ pub const BatchReader = struct {
     }
 };
 
-var initialized: bool = false;
-var detail_buf: [256]u8 = undefined;
-var detail_len: usize = 0;
+var init_state = std.atomic.Value(u8).init(0);
+threadlocal var detail_buf: [256]u8 = undefined;
+threadlocal var detail_len: usize = 0;
 
 pub fn lastDetail() []const u8 {
     return detail_buf[0..detail_len];
@@ -466,9 +639,16 @@ fn setDetail(s: []const u8) void {
 }
 
 fn ensureInit() !void {
-    if (initialized) return;
-    if (c.glacier_carquet_init() != 0) return error.CarquetInitFailed;
-    initialized = true;
+    if (init_state.load(.acquire) == 2) return;
+    while (init_state.cmpxchgWeak(0, 1, .acq_rel, .acquire)) |cur| {
+        if (cur == 2) return;
+        std.atomic.spinLoopHint();
+    }
+    if (c.glacier_carquet_init() != 0) {
+        init_state.store(0, .release);
+        return error.CarquetInitFailed;
+    }
+    init_state.store(2, .release);
 }
 
 pub fn openSource(allocator: std.mem.Allocator, source: FileSource) !Reader {
@@ -670,6 +850,51 @@ pub fn openLocation(allocator: std.mem.Allocator, t: @import("../vfs/source.zig"
         return openLocalPath(allocator, cached);
     }
     return openLocalPath(allocator, path);
+}
+
+var meta_mu: std.Io.Mutex = .init;
+var meta_reader: ?Reader = null;
+var meta_path: []u8 = &.{};
+var meta_size: u64 = 0;
+var meta_mtime: i96 = 0;
+
+/// One local footer kept open across statements. The lease holds the mutex.
+/// Do not close `reader`. A different size or mtime drops the previous footer.
+pub const MetaLease = struct {
+    reader: Reader,
+    io: std.Io,
+
+    pub fn release(self: *MetaLease) void {
+        meta_mu.unlock(self.io);
+    }
+};
+
+pub fn leaseLocalMeta(io: std.Io, path: []const u8) !MetaLease {
+    meta_mu.lockUncancelable(io);
+    errdefer meta_mu.unlock(io);
+    const st = try std.Io.Dir.cwd().statFile(io, path, .{});
+    if (meta_reader) |held| {
+        if (meta_size == st.size and meta_mtime == st.mtime.nanoseconds and std.mem.eql(u8, meta_path, path)) {
+            return .{ .reader = held, .io = io };
+        }
+        var old = held;
+        old.close();
+        meta_reader = null;
+        if (meta_path.len != 0) {
+            std.heap.smp_allocator.free(meta_path);
+            meta_path = &.{};
+        }
+    }
+    const reader = try openLocalPath(std.heap.smp_allocator, path);
+    errdefer {
+        var doomed = reader;
+        doomed.close();
+    }
+    meta_path = try std.heap.smp_allocator.dupe(u8, path);
+    meta_size = st.size;
+    meta_mtime = st.mtime.nanoseconds;
+    meta_reader = reader;
+    return .{ .reader = reader, .io = io };
 }
 
 fn openOwnedBuffer(allocator: std.mem.Allocator, buffer: []u8) !Reader {
