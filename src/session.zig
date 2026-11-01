@@ -712,6 +712,83 @@ pub const Session = struct {
         return physical.finishUnion(a, acc, query);
     }
 
+    /// `MAX` of a prefix sum of a non-negative column is the total sum.
+    fn maxOfRunningSum(
+        self: *Session,
+        a: std.mem.Allocator,
+        query: sql.Query,
+        stats: *ScanStats,
+        env: []const NamedBatch,
+    ) !?Batch {
+        const spec = physical.runningSumMax(query) orelse return null;
+        const sub = query.from_sub orelse return null;
+        if (findNamed(env, sub.from) != null or self.findTempIndex(sub.from) != null) return null;
+        if (std.ascii.startsWithIgnoreCase(sub.from, "glacier.")) return null;
+        const files = self.filesFor(a, sub.from, toIcebergAsOf(sub.as_of)) catch |err| switch (err) {
+            error.TableNotFound => return null,
+            else => return err,
+        };
+        const ok = try physical.columnNonNegative(self.transport(), files, spec.column);
+        if (ok != true) return null;
+        var lowered = sub.*;
+        const items = try a.alloc(sql.SelectItem, 1);
+        items[0] = .{ .agg = .{ .kind = .sum, .arg = spec.column, .alias = spec.alias, .distinct = false } };
+        lowered.items = items;
+        lowered.order_by = &.{};
+        lowered.limit = null;
+        lowered.offset = null;
+        lowered.distinct = false;
+        lowered.having = null;
+        return try self.runQueryEnv(a, lowered, stats, env);
+    }
+
+    /// `COUNT(*)` where a subquery's `ROW_NUMBER()` is 1 counts partitions, not ordered rows.
+    fn countRowNumberOne(
+        self: *Session,
+        a: std.mem.Allocator,
+        query: sql.Query,
+        stats: *ScanStats,
+        env: []const NamedBatch,
+    ) !?Batch {
+        const spec = physical.rowNumberOneCount(query) orelse return null;
+        const sub = query.from_sub orelse return null;
+        if (findNamed(env, sub.from) != null or self.findTempIndex(sub.from) != null) return null;
+        if (std.ascii.startsWithIgnoreCase(sub.from, "glacier.")) return null;
+        const extra: u64 = if (spec.key) |key| blk: {
+            const files = self.filesFor(a, sub.from, toIcebergAsOf(sub.as_of)) catch |err| switch (err) {
+                error.TableNotFound => return null,
+                else => return err,
+            };
+            const got = try physical.nullGroupExtra(self.transport(), files, key);
+            const n = got orelse return null;
+            if (sub.where != null and n != 0) return null;
+            break :blk n;
+        } else 0;
+        var lowered = sub.*;
+        const items = try a.alloc(sql.SelectItem, 1);
+        if (spec.key) |key| {
+            items[0] = .{ .agg = .{ .kind = .count, .arg = key, .alias = spec.alias, .distinct = true } };
+        } else {
+            items[0] = .{ .agg = .{ .kind = .count, .arg = null, .alias = spec.alias, .distinct = false } };
+        }
+        lowered.items = items;
+        lowered.order_by = &.{};
+        lowered.limit = null;
+        lowered.offset = null;
+        lowered.distinct = false;
+        lowered.having = null;
+        var batch = try self.runQueryEnv(a, lowered, stats, env);
+        if (batch.len != 1 or batch.columns.len != 1) return batch;
+        const col = &batch.columns[0];
+        if (col.data_type != .int64 or col.i64s.len == 0) return batch;
+        if (spec.key == null) {
+            if (col.i64s[0] > 0) col.i64s[0] = 1;
+        } else if (extra == 1) {
+            col.i64s[0] = std.math.add(i64, col.i64s[0], 1) catch return error.Overflow;
+        }
+        return batch;
+    }
+
     fn runLeafEnv(
         self: *Session,
         a: std.mem.Allocator,
@@ -726,6 +803,8 @@ pub const Session = struct {
         if (q.isNoFrom()) {
             return physical.execute(a, self.transport(), &.{}, q, null, stats, null);
         }
+        if (try self.countRowNumberOne(a, q, stats, env)) |batch| return batch;
+        if (try self.maxOfRunningSum(a, q, stats, env)) |batch| return batch;
         if (q.join) |j| {
             const left = try self.resolveSource(a, q.from, q.from_sub, q.as_of, stats, env);
             const right = try self.resolveSource(a, j.table, j.sub, null, stats, env);
@@ -4467,6 +4546,51 @@ fn expectPricesAbove(batch: Batch, min_exclusive: i64) !void {
     var i: usize = 0;
     while (i < batch.len) : (i += 1) {
         try std.testing.expect(prices[i] > min_exclusive);
+    }
+}
+
+test "ILIKE folds ASCII and Latin-1" {
+    var da: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = da.deinit();
+    const gpa = da.allocator();
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    try parquet.writeSalesFixture("/tmp/glacier_ilike.parquet");
+    var session = try Session.open(gpa, io, "/tmp/glacier_ilike.parquet");
+    defer session.close();
+
+    {
+        var result = try session.execute("SELECT COUNT(*) AS c FROM glacier_ilike WHERE category ILIKE 'F%'");
+        defer result.deinit();
+        const b = result.nextBatch() orelse return error.EmptyResult;
+        try std.testing.expectEqual(@as(i64, 5), b.columns[0].i64s[0]);
+    }
+    {
+        var result = try session.execute("SELECT COUNT(*) AS c FROM glacier_ilike WHERE category NOT ILIKE 'f%'");
+        defer result.deinit();
+        const b = result.nextBatch() orelse return error.EmptyResult;
+        try std.testing.expectEqual(@as(i64, 5), b.columns[0].i64s[0]);
+    }
+    {
+        var result = try session.execute("SELECT COUNT(*) AS c FROM glacier_ilike WHERE category ILIKE '_RUIT'");
+        defer result.deinit();
+        const b = result.nextBatch() orelse return error.EmptyResult;
+        try std.testing.expectEqual(@as(i64, 5), b.columns[0].i64s[0]);
+    }
+
+    const ids = [_]i64{ 1, 2 };
+    const prices = [_]i64{ 1, 2 };
+    const cats = [_][*:0]const u8{ "Äpple", "apple" };
+    try parquet.writeSalesRows("/tmp/glacier_ilike_latin.parquet", &ids, &prices, &cats);
+    var latin = try Session.open(gpa, io, "/tmp/glacier_ilike_latin.parquet");
+    defer latin.close();
+    {
+        var result = try latin.execute("SELECT COUNT(*) AS c FROM glacier_ilike_latin WHERE category ILIKE 'ä%'");
+        defer result.deinit();
+        const b = result.nextBatch() orelse return error.EmptyResult;
+        try std.testing.expectEqual(@as(i64, 1), b.columns[0].i64s[0]);
     }
 }
 
@@ -8796,6 +8920,66 @@ test "window COUNT SUM ROW_NUMBER PARTITION BY" {
         try std.testing.expectEqual(@as(usize, 2), off.len);
         try std.testing.expectEqual(all.columns[0].i64s[2], off.columns[0].i64s[0]);
         try std.testing.expectEqual(all.columns[0].i64s[3], off.columns[0].i64s[1]);
+    }
+
+    {
+        var result = try session.execute(
+            "SELECT COUNT(*) AS c FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY category ORDER BY price DESC) AS rn FROM glacier_window_sales) t WHERE rn = 1",
+        );
+        defer result.deinit();
+        const b = result.nextBatch() orelse return error.EmptyResult;
+        try std.testing.expectEqual(@as(i64, 3), b.columns[0].i64s[0]);
+    }
+
+    {
+        var result = try session.execute(
+            "SELECT COUNT(*) AS c FROM (SELECT ROW_NUMBER() OVER (PARTITION BY category ORDER BY price DESC) AS rn FROM glacier_window_sales) t WHERE 1 = rn",
+        );
+        defer result.deinit();
+        const b = result.nextBatch() orelse return error.EmptyResult;
+        try std.testing.expectEqual(@as(i64, 3), b.columns[0].i64s[0]);
+    }
+
+    {
+        var result = try session.execute(
+            "SELECT COUNT(*) AS c FROM (SELECT ROW_NUMBER() OVER (PARTITION BY category ORDER BY price DESC) AS rn FROM glacier_window_sales) t WHERE rn = 3",
+        );
+        defer result.deinit();
+        const b = result.nextBatch() orelse return error.EmptyResult;
+        try std.testing.expectEqual(@as(i64, 2), b.columns[0].i64s[0]);
+    }
+
+    {
+        var result = try session.execute(
+            "SELECT COUNT(*) AS c FROM (SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn FROM glacier_window_sales) t WHERE rn = 1",
+        );
+        defer result.deinit();
+        const b = result.nextBatch() orelse return error.EmptyResult;
+        try std.testing.expectEqual(@as(i64, 1), b.columns[0].i64s[0]);
+    }
+
+    {
+        var result = try session.execute(
+            "SELECT MAX(s) AS m FROM (SELECT SUM(price) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s FROM glacier_window_sales) t",
+        );
+        defer result.deinit();
+        const b = result.nextBatch() orelse return error.EmptyResult;
+        try std.testing.expectEqual(@as(i64, 1275), b.columns[0].i64s[0]);
+    }
+
+    {
+        const ids = [_]i64{ 1, 2 };
+        const prices = [_]i64{ 5, -3 };
+        const cats = [_][*:0]const u8{ "a", "a" };
+        try parquet.writeSalesRows("/tmp/glacier_runsum_neg.parquet", &ids, &prices, &cats);
+        var neg = try Session.open(gpa, io, "/tmp/glacier_runsum_neg.parquet");
+        defer neg.close();
+        var result = try neg.execute(
+            "SELECT MAX(s) AS m FROM (SELECT SUM(price) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s FROM glacier_runsum_neg) t",
+        );
+        defer result.deinit();
+        const b = result.nextBatch() orelse return error.EmptyResult;
+        try std.testing.expectEqual(@as(i64, 5), b.columns[0].i64s[0]);
     }
 }
 

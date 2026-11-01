@@ -100,6 +100,478 @@ pub fn execute(
     return executeNoJoin(allocator, t, files, query, fallback_schema, stats);
 }
 
+fn topNShape(query: sql.Query) bool {
+    if (query.where != null or query.distinct or query.needsAgg() or query.hasWindow()) return false;
+    if (query.group_by.len != 0 or query.grouping_sets.len != 0 or query.order_by.len == 0) return false;
+    if (query.limit == null or query.items.len == 0) return false;
+    const keep = (query.offset orelse 0) +| query.limit.?;
+    if (keep == 0 or keep > (1 << 20)) return false;
+    for (query.items) |item| if (item != .column) return false;
+    return true;
+}
+
+const TopKind = enum { int, float };
+
+const TopSlot = struct {
+    name: []const u8,
+    out_name: []const u8,
+    kind: TopKind,
+    width: u8,
+    out: DataType,
+    date: bool,
+    cols: []i32,
+};
+
+const TopRank = struct { file: u32, rg: i32, bound: u64 };
+
+const TopRun = struct {
+    kind: TopKind,
+    desc: bool,
+    slots: []u64,
+    stride: usize,
+    n: usize,
+    keep: usize,
+    lead: usize,
+    order_slot: []usize,
+    order_desc: []bool,
+    kinds: []TopKind,
+    widths: []u8,
+};
+
+fn topCell(kind: TopKind, raw: u64, other: u64) std.math.Order {
+    return switch (kind) {
+        .int => std.math.order(@as(i64, @bitCast(raw)), @as(i64, @bitCast(other))),
+        .float => std.math.order(@as(f64, @bitCast(raw)), @as(f64, @bitCast(other))),
+    };
+}
+
+fn scanTopN(
+    allocator: std.mem.Allocator,
+    t: vfs.Transport,
+    files: []const iceberg.DataFile,
+    query: sql.Query,
+    stats: ?*ScanStats,
+) !?Batch {
+    if (!topNShape(query) or filesHaveDeletes(files) or files.len == 0) return null;
+    const heap = std.heap.smp_allocator;
+    const nfiles = files.len;
+    var slots: std.ArrayList(TopSlot) = .empty;
+    defer {
+        for (slots.items) |s| {
+            if (s.cols.len > 0) heap.free(s.cols);
+            heap.free(s.name);
+        }
+        slots.deinit(heap);
+    }
+    var lead: usize = 0;
+    var lead_desc = false;
+    var planned = false;
+    var ranks: std.ArrayList(TopRank) = .empty;
+    defer ranks.deinit(heap);
+
+    for (files, 0..) |file, fi| {
+        if (file.format != .parquet or file.bytes != null or aws.isRemote(file.path)) return null;
+        var reader = try parquet.openLocation(allocator, t, file.path);
+        defer reader.close();
+        if (!planned) {
+            for (query.items) |item| {
+                const cref = item.column;
+                var col_i: i32 = 0;
+                var found = false;
+                while (col_i < reader.numColumns()) : (col_i += 1) {
+                    const meta = reader.column(col_i) orelse continue;
+                    if (!colSame(meta.name, cref.name)) continue;
+                    const slot = try topSlot(heap, reader, col_i, meta, cref, nfiles) orelse return null;
+                    try slots.append(heap, slot);
+                    found = true;
+                    break;
+                }
+                if (!found) return null;
+            }
+            for (query.order_by) |ob| {
+                var hit: ?usize = null;
+                for (slots.items, 0..) |s, si| {
+                    if (!colSame(s.name, ob.column) and !colSame(s.out_name, ob.column)) continue;
+                    if (hit != null) return null;
+                    hit = si;
+                }
+                if (hit == null) {
+                    var col_i: i32 = 0;
+                    var found = false;
+                    while (col_i < reader.numColumns()) : (col_i += 1) {
+                        const meta = reader.column(col_i) orelse continue;
+                        if (!colSame(meta.name, ob.column)) continue;
+                        const cref = sql.ColumnRef{ .name = ob.column, .alias = null };
+                        const slot = try topSlot(heap, reader, col_i, meta, cref, nfiles) orelse return null;
+                        try slots.append(heap, slot);
+                        hit = slots.items.len - 1;
+                        found = true;
+                        break;
+                    }
+                    if (!found) return null;
+                }
+            }
+            const lead_name = query.order_by[0].column;
+            var found_lead = false;
+            for (slots.items, 0..) |s, si| {
+                if (!colSame(s.name, lead_name) and !colSame(s.out_name, lead_name)) continue;
+                lead = si;
+                lead_desc = query.order_by[0].desc;
+                found_lead = true;
+                break;
+            }
+            if (!found_lead) return null;
+            planned = true;
+        }
+        for (slots.items, 0..) |*s, si| {
+            var col_i: i32 = 0;
+            var found = false;
+            while (col_i < reader.numColumns()) : (col_i += 1) {
+                const meta = reader.column(col_i) orelse continue;
+                if (!colSame(meta.name, s.name)) continue;
+                const width: u8 = switch (meta.physical_type) {
+                    .int32, .float => 4,
+                    .int64, .double => 8,
+                    else => return null,
+                };
+                const kind: TopKind = if (meta.physical_type == .float or meta.physical_type == .double) .float else .int;
+                if (kind != s.kind or width != s.width) return null;
+                if (!columnAllPresent(reader, col_i)) return null;
+                s.cols[fi] = col_i;
+                found = true;
+                if (si == lead) {
+                    var rg: i32 = 0;
+                    const nrg = reader.numRowGroups();
+                    while (rg < nrg) : (rg += 1) {
+                        const b = reader.columnBounds(rg, col_i) catch return null;
+                        if (b.num_values <= 0) continue;
+                        if (b.has_min_max == 0 or b.min_exact == 0 or b.max_exact == 0) return null;
+                        const raw = if (lead_desc) b.maxBytes() else b.minBytes();
+                        const bound = readTopBits(raw, s.kind, s.width) orelse return null;
+                        try ranks.append(heap, .{ .file = @intCast(fi), .rg = rg, .bound = bound });
+                    }
+                }
+                break;
+            }
+            if (!found) return null;
+        }
+    }
+    if (!planned) return null;
+
+    const keep: usize = @intCast((query.offset orelse 0) +| query.limit.?);
+    const stride = slots.items.len;
+    const store = try heap.alloc(u64, keep * stride);
+    defer heap.free(store);
+    @memset(store, 0);
+    var order_slot = try heap.alloc(usize, query.order_by.len);
+    defer heap.free(order_slot);
+    var order_desc = try heap.alloc(bool, query.order_by.len);
+    defer heap.free(order_desc);
+    for (query.order_by, 0..) |ob, oi| {
+        order_desc[oi] = ob.desc;
+        var hit = false;
+        for (slots.items, 0..) |s, si| {
+            if (!colSame(s.name, ob.column) and !colSame(s.out_name, ob.column)) continue;
+            order_slot[oi] = si;
+            hit = true;
+            break;
+        }
+        if (!hit) return null;
+    }
+    const kinds = try heap.alloc(TopKind, stride);
+    defer heap.free(kinds);
+    const widths = try heap.alloc(u8, stride);
+    defer heap.free(widths);
+    for (slots.items, kinds, widths) |s, *k, *w| {
+        k.* = s.kind;
+        w.* = s.width;
+    }
+
+    var run = TopRun{
+        .kind = slots.items[lead].kind,
+        .desc = lead_desc,
+        .slots = store,
+        .stride = stride,
+        .n = 0,
+        .keep = keep,
+        .lead = lead,
+        .order_slot = order_slot,
+        .order_desc = order_desc,
+        .kinds = kinds,
+        .widths = widths,
+    };
+
+    std.mem.sort(TopRank, ranks.items, run, topRankBefore);
+    var opened = false;
+    var reader: parquet.Reader = undefined;
+    var open_file: u32 = 0;
+    defer if (opened) reader.close();
+    var ri: usize = 0;
+    while (ri < ranks.items.len) : (ri += 1) {
+        const rank = ranks.items[ri];
+        if (run.n == run.keep and topBoundLoses(run, rank.bound)) {
+            if (stats) |s| s.row_groups_pruned += ranks.items.len - ri;
+            break;
+        }
+        if (!opened or open_file != rank.file) {
+            if (opened) reader.close();
+            reader = try parquet.openLocation(allocator, t, files[rank.file].path);
+            opened = true;
+            open_file = rank.file;
+            if (stats) |s| s.files_opened += 1;
+        }
+        const ids = try heap.alloc(i32, stride);
+        defer heap.free(ids);
+        for (slots.items, 0..) |s, si| ids[si] = s.cols[rank.file];
+        if (!try absorbTopGroup(&run, reader, ids, rank.rg)) return null;
+    }
+    return try finishTop(allocator, query, slots.items, &run);
+}
+
+fn topSlot(
+    heap: std.mem.Allocator,
+    reader: parquet.Reader,
+    col_i: i32,
+    meta: parquet.Column,
+    cref: sql.ColumnRef,
+    nfiles: usize,
+) !?TopSlot {
+    if (reader.columnRepLevel(col_i) != 0) return null;
+    const logical = parquet.columnLogical(reader, col_i);
+    const lid: parquet.LogicalId = @enumFromInt(logical.id);
+    if (lid == .decimal or lid == .timestamp or lid == .uuid) return null;
+    const width: u8 = switch (meta.physical_type) {
+        .int32, .float => 4,
+        .int64, .double => 8,
+        else => return null,
+    };
+    const kind: TopKind = if (meta.physical_type == .float or meta.physical_type == .double) .float else .int;
+    const out: DataType = switch (meta.physical_type) {
+        .int32 => .int32,
+        .int64 => .int64,
+        .float => .float32,
+        .double => .float64,
+        else => return null,
+    };
+    const cols = try heap.alloc(i32, nfiles);
+    @memset(cols, -1);
+    cols[0] = col_i;
+    return .{
+        .name = try heap.dupe(u8, meta.name),
+        .out_name = cref.alias orelse cref.name,
+        .kind = kind,
+        .width = width,
+        .out = out,
+        .date = lid == .date,
+        .cols = cols,
+    };
+}
+
+fn readTopBits(bytes: []const u8, kind: TopKind, width: u8) ?u64 {
+    if (kind == .int and width == 4 and bytes.len >= 4) {
+        return @bitCast(@as(i64, std.mem.readInt(i32, bytes[0..4], .little)));
+    }
+    if (kind == .int and width == 8 and bytes.len >= 8) {
+        return std.mem.readInt(u64, bytes[0..8], .little);
+    }
+    if (kind == .float and width == 4 and bytes.len >= 4) {
+        const f: f64 = @as(f32, @bitCast(std.mem.readInt(u32, bytes[0..4], .little)));
+        return @bitCast(f);
+    }
+    if (kind == .float and width == 8 and bytes.len >= 8) {
+        return std.mem.readInt(u64, bytes[0..8], .little);
+    }
+    return null;
+}
+
+fn topRankBefore(run: TopRun, a: TopRank, b: TopRank) bool {
+    const ord = topCell(run.kind, a.bound, b.bound);
+    if (ord == .eq) return false;
+    if (run.desc) return ord == .gt;
+    return ord == .lt;
+}
+
+fn topBoundLoses(run: TopRun, bound: u64) bool {
+    const worst = run.slots[run.lead];
+    const ord = topCell(run.kind, bound, worst);
+    if (run.desc) return ord == .lt;
+    return ord == .gt;
+}
+
+fn topRowBefore(run: TopRun, a: usize, b: usize) bool {
+    const as = a * run.stride;
+    const bs = b * run.stride;
+    for (run.order_slot, run.order_desc) |slot, desc| {
+        const ord = topCell(run.kinds[slot], run.slots[as + slot], run.slots[bs + slot]);
+        if (ord == .eq) continue;
+        if (desc) return ord == .gt;
+        return ord == .lt;
+    }
+    return false;
+}
+
+fn topCandBeforeRun(run: TopRun, cand: []const u64, row: usize) bool {
+    const base = row * run.stride;
+    for (run.order_slot, run.order_desc) |slot, desc| {
+        const ord = topCell(run.kinds[slot], cand[slot], run.slots[base + slot]);
+        if (ord == .eq) continue;
+        if (desc) return ord == .gt;
+        return ord == .lt;
+    }
+    return false;
+}
+
+fn topSiftUp(run: TopRun, start: usize) void {
+    var i = start;
+    while (i > 0) {
+        const parent = (i - 1) / 2;
+        if (!topRowBefore(run, parent, i)) break;
+        var c: usize = 0;
+        while (c < run.stride) : (c += 1) {
+            std.mem.swap(u64, &run.slots[parent * run.stride + c], &run.slots[i * run.stride + c]);
+        }
+        i = parent;
+    }
+}
+
+fn topSiftDown(run: TopRun, start: usize) void {
+    var i = start;
+    while (true) {
+        var worst = i;
+        const left = i * 2 + 1;
+        const right = left + 1;
+        if (left < run.n and topRowBefore(run, worst, left)) worst = left;
+        if (right < run.n and topRowBefore(run, worst, right)) worst = right;
+        if (worst == i) break;
+        var c: usize = 0;
+        while (c < run.stride) : (c += 1) {
+            std.mem.swap(u64, &run.slots[worst * run.stride + c], &run.slots[i * run.stride + c]);
+        }
+        i = worst;
+    }
+}
+
+fn offerTop(run: *TopRun, cand: []const u64) void {
+    if (run.n < run.keep) {
+        const base = run.n * run.stride;
+        @memcpy(run.slots[base..][0..run.stride], cand);
+        run.n += 1;
+        topSiftUp(run.*, run.n - 1);
+        return;
+    }
+    if (!topCandBeforeRun(run.*, cand, 0)) return;
+    @memcpy(run.slots[0..run.stride], cand);
+    topSiftDown(run.*, 0);
+}
+
+fn absorbTopGroup(run: *TopRun, reader: parquet.Reader, ids: []const i32, rg: i32) !bool {
+    var none: [0]u8 = .{};
+    var slice = RgSlice{ .lo = rg, .hi = rg + 1, .where = null, .stats = null, .seen = &none };
+    var hook = parquet.RgHook{ .keep = keepRowGroupSlice, .user = &slice };
+    var br = try reader.openBatchFilteredThread(ids, 262144, &hook, false, true, false);
+    defer br.close();
+    const cand = try std.heap.smp_allocator.alloc(u64, run.stride);
+    defer std.heap.smp_allocator.free(cand);
+    while (try br.next()) |rb_val| {
+        try checkCancel();
+        var rb = rb_val;
+        defer rb.deinit();
+        if (rb.numRows() <= 0) continue;
+        const n0 = rb.numRows();
+        const kn: usize = @intCast(n0);
+        var cols_ptr: [16][*]const u8 = undefined;
+        var cols_null: [16]?[*]const u8 = undefined;
+        if (run.stride > cols_ptr.len) return false;
+        var si: usize = 0;
+        while (si < run.stride) : (si += 1) {
+            const vals = try rb.columnValues(@intCast(si));
+            if (@as(usize, @intCast(@max(vals.n, 0))) != kn) return error.ParquetOpenFailed;
+            if (vals.nulls != null and bitmapHasNull(vals.nulls, kn)) return false;
+            cols_ptr[si] = vals.ptr;
+            cols_null[si] = vals.nulls;
+        }
+        var row: usize = 0;
+        while (row < kn) : (row += 1) {
+            if ((row & 8191) == 0) try pollCancel();
+            var s: usize = 0;
+            while (s < run.stride) : (s += 1) {
+                cand[s] = readRowBits(cols_ptr[s], row, run.kinds[s], run.widths[s]);
+            }
+            offerTop(run, cand);
+        }
+    }
+    return true;
+}
+
+fn readRowBits(ptr: [*]const u8, row: usize, kind: TopKind, width: u8) u64 {
+    const off = row * width;
+    if (kind == .int and width == 4) {
+        return @bitCast(@as(i64, std.mem.readInt(i32, ptr[off..][0..4], .little)));
+    }
+    if (kind == .float and width == 4) {
+        const f: f64 = @as(f32, @bitCast(std.mem.readInt(u32, ptr[off..][0..4], .little)));
+        return @bitCast(f);
+    }
+    return std.mem.readInt(u64, ptr[off..][0..8], .little);
+}
+
+fn finishTop(allocator: std.mem.Allocator, query: sql.Query, slots: []const TopSlot, run: *TopRun) !Batch {
+    const nout = query.items.len;
+    const idx = try allocator.alloc(usize, run.n);
+    defer allocator.free(idx);
+    for (idx, 0..) |*slot, i| slot.* = i;
+    std.mem.sort(usize, idx, run.*, topRowBefore);
+    const off_u = query.offset orelse 0;
+    const start: usize = if (off_u >= run.n) run.n else @intCast(off_u);
+    const want: usize = @intCast(@min(query.limit.?, @as(u64, run.n - start)));
+    const cols = try allocator.alloc(Column, nout);
+    var oi: usize = 0;
+    while (oi < nout) : (oi += 1) {
+        const slot = slots[oi];
+        const name = try allocator.dupe(u8, slot.out_name);
+        var col = Column{ .name = name, .data_type = slot.out, .len = want, .logical_date = slot.date };
+        switch (slot.out) {
+            .int32 => {
+                const vals = try allocator.alloc(i32, want);
+                var j: usize = 0;
+                while (j < want) : (j += 1) {
+                    const bits = run.slots[idx[start + j] * run.stride + oi];
+                    vals[j] = @intCast(@as(i64, @bitCast(bits)));
+                }
+                col.i32s = vals;
+            },
+            .int64 => {
+                const vals = try allocator.alloc(i64, want);
+                var j: usize = 0;
+                while (j < want) : (j += 1) {
+                    vals[j] = @bitCast(run.slots[idx[start + j] * run.stride + oi]);
+                }
+                col.i64s = vals;
+            },
+            .float32 => {
+                const vals = try allocator.alloc(f32, want);
+                var j: usize = 0;
+                while (j < want) : (j += 1) {
+                    const f: f64 = @bitCast(run.slots[idx[start + j] * run.stride + oi]);
+                    vals[j] = @floatCast(f);
+                }
+                col.f32s = vals;
+            },
+            .float64 => {
+                const vals = try allocator.alloc(f64, want);
+                var j: usize = 0;
+                while (j < want) : (j += 1) {
+                    vals[j] = @bitCast(run.slots[idx[start + j] * run.stride + oi]);
+                }
+                col.f64s = vals;
+            },
+            else => return error.TypeMismatch,
+        }
+        cols[oi] = col;
+    }
+    return .{ .columns = cols, .len = want };
+}
+
 fn executeNoJoin(
     allocator: std.mem.Allocator,
     t: vfs.Transport,
@@ -112,6 +584,7 @@ fn executeNoJoin(
         const fields = fallback_schema orelse return error.TableNotFound;
         return executeOnBatch(allocator, try emptyFromSchema(allocator, fields), query);
     }
+    if (try scanTopN(allocator, t, files, query, stats)) |batch| return batch;
 
     if (canStreamQuery(query) and filesAreStreamable(files) and !filesHaveDeletes(files)) {
         return executeStream(allocator, t, files, query, fallback_schema, stats);
@@ -168,6 +641,92 @@ fn filesHaveDeletes(files: []const iceberg.DataFile) bool {
         if (f.deleted_pos.len > 0 or f.eq_deletes.len > 0) return true;
     }
     return false;
+}
+
+/// 1 when the column has a null, 0 when every row group says it has none.
+/// Null when a group does not publish a null count, so the caller keeps the slow plan.
+pub fn nullGroupExtra(t: vfs.Transport, files: []const iceberg.DataFile, column: []const u8) !?u64 {
+    if (filesHaveDeletes(files)) return null;
+    var extra: u64 = 0;
+    for (files) |file| {
+        if (file.format != .parquet or file.bytes != null) return null;
+        const remote = aws.isRemote(file.path);
+        var owned: ?parquet.Reader = null;
+        defer if (owned) |*r| r.close();
+        var lease: ?parquet.MetaLease = null;
+        defer if (lease) |*held| held.release();
+        const reader: parquet.Reader = if (remote) blk: {
+            owned = try parquet.openLocation(t.allocator, t, file.path);
+            break :blk owned.?;
+        } else blk: {
+            lease = try parquet.leaseLocalMeta(t.io, file.path);
+            break :blk lease.?.reader;
+        };
+        const col = findFileCol(reader, column) orelse return null;
+        if (reader.columnRepLevel(col) != 0) return null;
+        var rg: i32 = 0;
+        const nrg = reader.numRowGroups();
+        while (rg < nrg) : (rg += 1) {
+            const b = reader.columnBounds(rg, col) catch return null;
+            if (b.num_values < 0) return null;
+            if (b.num_values == 0) continue;
+            if (b.has_null_count == 0 or b.null_count < 0) return null;
+            if (b.null_count > 0) extra = 1;
+        }
+    }
+    return extra;
+}
+
+/// True when every exact minimum is >= 0. Null when a group hides its minimum,
+/// so a running sum may peak before the end.
+pub fn columnNonNegative(t: vfs.Transport, files: []const iceberg.DataFile, column: []const u8) !?bool {
+    if (filesHaveDeletes(files)) return null;
+    for (files) |file| {
+        if (file.format != .parquet or file.bytes != null) return null;
+        const remote = aws.isRemote(file.path);
+        var owned: ?parquet.Reader = null;
+        defer if (owned) |*r| r.close();
+        var lease: ?parquet.MetaLease = null;
+        defer if (lease) |*held| held.release();
+        const reader: parquet.Reader = if (remote) blk: {
+            owned = try parquet.openLocation(t.allocator, t, file.path);
+            break :blk owned.?;
+        } else blk: {
+            lease = try parquet.leaseLocalMeta(t.io, file.path);
+            break :blk lease.?.reader;
+        };
+        const col = findFileCol(reader, column) orelse return null;
+        if (reader.columnRepLevel(col) != 0) return null;
+        const meta = reader.column(col) orelse return null;
+        const lid: parquet.LogicalId = @enumFromInt(parquet.columnLogical(reader, col).id);
+        if (lid == .timestamp or lid == .uuid) return null;
+        switch (meta.physical_type) {
+            .int32, .int64, .float, .double => {},
+            else => return null,
+        }
+        var rg: i32 = 0;
+        const nrg = reader.numRowGroups();
+        while (rg < nrg) : (rg += 1) {
+            const b = reader.columnBounds(rg, col) catch return null;
+            if (b.num_values <= 0) continue;
+            const all_null = b.has_null_count != 0 and b.null_count == b.num_values;
+            if (all_null) continue;
+            if (b.has_min_max == 0 or b.min_exact == 0) return null;
+            const negative = switch (meta.physical_type) {
+                .float, .double => blk: {
+                    const v = statF64(b.minBytes(), meta.physical_type) orelse return null;
+                    if (!std.math.isFinite(v)) return null;
+                    break :blk v < 0;
+                },
+                else => blk: {
+                    const v = statI128(b.minBytes(), meta.physical_type) orelse return null;
+                    break :blk v < 0;
+                },
+            };
+            if (negative) return false;
+        }
+    }
+    return true;
 }
 
 fn filesHaveEqDeletes(files: []const iceberg.DataFile) bool {
@@ -985,7 +1544,16 @@ fn applyTail(allocator: std.mem.Allocator, scanned: Batch, query: sql.Query, t: 
         batch = try applyWindows(allocator, batch, query);
     }
     if (query.order_by.len > 0 and !t.sort_done) {
-        batch = try sortBatch(allocator, batch, query.order_by);
+        const keep: u64 = if (!query.distinct and !query.hasWindow()) blk: {
+            const lim = query.limit orelse break :blk batch.len;
+            const off = query.offset orelse 0;
+            break :blk off +| lim;
+        } else batch.len;
+        if (keep < @as(u64, batch.len)) {
+            batch = try topKBatch(allocator, batch, query.order_by, @intCast(keep));
+        } else {
+            batch = try sortBatch(allocator, batch, query.order_by);
+        }
     }
     if ((!query.needsAgg() and !query.isStar()) or (query.needsAgg() and query.hasWindow())) {
         batch = try projectItems(allocator, batch, query);
@@ -1027,6 +1595,149 @@ fn windowPrefixPushable(w: sql.Window, order: []const sql.OrderBy) bool {
             return !boundLooksForward(frame.start) and !boundLooksForward(frame.end);
         },
     }
+}
+
+/// `COUNT(*)` of `ROW_NUMBER() = 1` is the number of partitions.
+/// `key` is null when `PARTITION BY` is empty: the count is 1 if any row remains.
+pub const RowNumberOne = struct {
+    key: ?[]const u8,
+    alias: ?[]const u8,
+};
+
+fn windowSpecOf(query: sql.Query, w: sql.Window) ?sql.WindowSpec {
+    if (w.spec.ref) |name| {
+        for (query.named_windows) |nw| {
+            if (std.ascii.eqlIgnoreCase(nw.name, name)) return nw.spec;
+        }
+        return null;
+    }
+    return w.spec;
+}
+
+fn columnEqualToOne(col_e: *const sql.Expr, lit_e: *const sql.Expr, qual: ?[]const u8) ?[]const u8 {
+    const raw = sql.asColumn(col_e) orelse return null;
+    const lit = sql.asLiteral(lit_e) orelse return null;
+    const n: i64 = switch (lit) {
+        .int => |v| v,
+        else => return null,
+    };
+    if (n != 1) return null;
+    if (std.mem.indexOfScalar(u8, raw, '.')) |dot| {
+        const have = qual orelse return null;
+        if (!std.ascii.eqlIgnoreCase(raw[0..dot], have)) return null;
+        return raw[dot + 1 ..];
+    }
+    return raw;
+}
+
+fn whereIsRowNumberOne(expr: *const sql.BoolExpr, qual: ?[]const u8) ?[]const u8 {
+    if (expr.* != .cmp) return null;
+    const c = expr.cmp;
+    if (c.op != .eq) return null;
+    return columnEqualToOne(c.left, c.right, qual) orelse columnEqualToOne(c.right, c.left, qual);
+}
+
+pub fn rowNumberOneCount(query: sql.Query) ?RowNumberOne {
+    const sub = query.from_sub orelse return null;
+    if (query.join != null or query.union_right != null) return null;
+    if (query.group_by.len != 0 or query.grouping_sets.len != 0 or query.having != null) return null;
+    if (query.distinct or query.limit != null or query.offset != null or query.hasWindow()) return null;
+    if (query.items.len != 1 or query.items[0] != .agg) return null;
+    const agg = query.items[0].agg;
+    if (agg.kind != .count or agg.distinct or agg.arg != null) return null;
+    const filtered = whereIsRowNumberOne(query.where orelse return null, query.from_alias orelse if (query.from.len > 0) query.from else null) orelse return null;
+
+    if (sub.join != null or sub.union_right != null or sub.from_sub != null) return null;
+    if (sub.group_by.len != 0 or sub.grouping_sets.len != 0 or sub.having != null) return null;
+    if (sub.distinct or sub.limit != null or sub.offset != null or sub.needsAgg()) return null;
+    if (sub.from.len == 0) return null;
+
+    var found = false;
+    var key: ?[]const u8 = null;
+    for (sub.items) |item| {
+        if (item != .window) continue;
+        const w = item.window;
+        const label: []const u8 = if (w.alias) |a| a else if (w.kind == .row_number) "row_number" else continue;
+        if (!std.ascii.eqlIgnoreCase(label, filtered)) continue;
+        if (found) return null;
+        found = true;
+        if (w.kind != .row_number) return null;
+        const spec = windowSpecOf(sub.*, w) orelse return null;
+        if (spec.partition_by.len > 1) return null;
+        key = if (spec.partition_by.len == 1) spec.partition_by[0] else null;
+    }
+    if (!found) return null;
+    return .{ .key = key, .alias = agg.alias };
+}
+
+/// `MAX` of a prefix `SUM` is the total when every value is >= 0.
+/// The order does not change that peak.
+pub const RunningSumMax = struct {
+    column: []const u8,
+    alias: ?[]const u8,
+};
+
+fn prefixSumFrame(spec: sql.WindowSpec) bool {
+    if (spec.partition_by.len != 0) return false;
+    if (spec.frame) |frame| {
+        if (frame.start != .unbounded_preceding or frame.end != .current_row) return false;
+        return frame.unit == .rows or frame.unit == .range;
+    }
+    return spec.order_by.len > 0;
+}
+
+fn sumLabelMatches(want: []const u8, arg: []const u8) bool {
+    const prefix = "sum_";
+    if (want.len != prefix.len + arg.len) return false;
+    if (!std.ascii.eqlIgnoreCase(want[0..prefix.len], prefix)) return false;
+    return std.ascii.eqlIgnoreCase(want[prefix.len..], arg);
+}
+
+fn bareName(raw: []const u8, qual: ?[]const u8) ?[]const u8 {
+    if (std.mem.indexOfScalar(u8, raw, '.')) |dot| {
+        const have = qual orelse return null;
+        if (!std.ascii.eqlIgnoreCase(raw[0..dot], have)) return null;
+        return raw[dot + 1 ..];
+    }
+    return raw;
+}
+
+pub fn runningSumMax(query: sql.Query) ?RunningSumMax {
+    const sub = query.from_sub orelse return null;
+    if (query.join != null or query.union_right != null) return null;
+    if (query.where != null or query.group_by.len != 0 or query.grouping_sets.len != 0 or query.having != null) return null;
+    if (query.distinct or query.limit != null or query.offset != null or query.hasWindow()) return null;
+    if (query.items.len != 1 or query.items[0] != .agg) return null;
+    const agg = query.items[0].agg;
+    if (agg.kind != .max or agg.distinct) return null;
+    const want = bareName(agg.arg orelse return null, query.from_alias orelse if (query.from.len > 0) query.from else null) orelse return null;
+
+    if (sub.join != null or sub.union_right != null or sub.from_sub != null) return null;
+    if (sub.group_by.len != 0 or sub.grouping_sets.len != 0 or sub.having != null) return null;
+    if (sub.distinct or sub.limit != null or sub.offset != null or sub.needsAgg()) return null;
+    if (sub.from.len == 0) return null;
+
+    var found = false;
+    var column: []const u8 = "";
+    for (sub.items) |item| {
+        if (item != .window) continue;
+        const w = item.window;
+        const matches = if (w.alias) |a|
+            std.ascii.eqlIgnoreCase(a, want)
+        else if (w.arg) |arg|
+            sumLabelMatches(want, arg)
+        else
+            std.ascii.eqlIgnoreCase(want, "sum");
+        if (!matches) continue;
+        if (found) return null;
+        found = true;
+        if (w.kind != .sum) return null;
+        const spec = windowSpecOf(sub.*, w) orelse return null;
+        if (!prefixSumFrame(spec)) return null;
+        column = w.arg orelse return null;
+    }
+    if (!found or column.len == 0) return null;
+    return .{ .column = column, .alias = agg.alias };
 }
 
 fn canPushLimitBeforeWindow(query: sql.Query) bool {
@@ -1983,6 +2694,7 @@ pub fn explainScanMode(query: sql.Query, files: []const iceberg.DataFile) []cons
     {
         if (query.needsAgg() and query.group_by.len == 0) return "aggregate";
         if (query.needsAgg()) return "hash_aggregate";
+        if (topNShape(query)) return "topn";
         if (query.order_by.len > 0) return "sort";
         if (query.distinct) return "distinct";
     }
@@ -2515,7 +3227,7 @@ fn textPredKeep(pred: ScanPred, s: []const u8) ?bool {
             };
             break :blk std.mem.order(u8, s, lo) != .lt and std.mem.order(u8, s, hi) != .gt;
         },
-        .like => likeMatch(s, pred.pattern, pred.escape),
+        .like => likeMatch(s, pred.pattern, pred.escape, pred.fold),
     };
     return if (pred.negated) !hit else hit;
 }
@@ -2542,6 +3254,7 @@ const ScanPred = struct {
     hi: sql.Literal = .null,
     pattern: []const u8 = &.{},
     escape: u8 = 0,
+    fold: bool = false,
 };
 
 fn scanPred(expr: *const sql.BoolExpr) ?ScanPred {
@@ -2591,6 +3304,7 @@ fn scanPred(expr: *const sql.BoolExpr) ?ScanPred {
                 .negated = p.negated,
                 .pattern = p.pattern,
                 .escape = p.escape,
+                .fold = p.fold,
             };
         },
         else => return null,
@@ -3780,7 +4494,7 @@ fn feedTextDictCount(
     if (d == null and plain.nrows == 0) return false;
     var like_plan: LikePlan = undefined;
     const plan: ?*const LikePlan = if (pred.form == .like) blk: {
-        like_plan = compileLike(pred.pattern, pred.escape);
+        like_plan = compileLike(pred.pattern, pred.escape, pred.fold);
         break :blk &like_plan;
     } else null;
     var matched: u64 = 0;
@@ -4035,10 +4749,13 @@ const GroupAcc = struct {
     alloc: std.mem.Allocator,
     ints: std.AutoArrayHashMapUnmanaged(i64, []AggState) = .empty,
     strs: std.StringArrayHashMapUnmanaged([]AggState) = .empty,
-    kind: enum { none, ints, strs } = .none,
+    kind: enum { none, ints, strs, runs } = .none,
     key_dt: DataType = .int64,
     key_date: bool = false,
     sum_float: bool = false,
+    run_keys: []i64 = &.{},
+    run_pay: []NumPay = &.{},
+    run_desc: []RunAgg = &.{},
 
     fn deinit(self: *GroupAcc) void {
         var ii = self.ints.iterator();
@@ -4050,6 +4767,9 @@ const GroupAcc = struct {
             self.alloc.free(e.value_ptr.*);
         }
         self.strs.deinit(self.alloc);
+        if (self.run_keys.len > 0) std.heap.smp_allocator.free(self.run_keys);
+        if (self.run_pay.len > 0) std.heap.smp_allocator.free(self.run_pay);
+        if (self.run_desc.len > 0) self.alloc.free(self.run_desc);
     }
 
     fn touchInt(self: *GroupAcc, key: i64, query: sql.Query) ![]AggState {
@@ -4725,7 +5445,7 @@ fn readGlobalSpan(job: *GSlice, reader: parquet.Reader, picked: []const i32, lo:
     var like_plan: LikePlan = undefined;
     var plain_scan = PlainScan{};
     if (hist) if (job.query.where) |w| if (scanPred(w)) |pred| if (pred.form == .like) {
-        like_plan = compileLike(pred.pattern, pred.escape);
+        like_plan = compileLike(pred.pattern, pred.escape, pred.fold);
         plain_scan = .{ .plan = &like_plan, .negated = pred.negated, .on = true };
         br.setPlainPage(glacierPlainPage, &plain_scan);
     };
@@ -5312,6 +6032,1397 @@ fn readGroupBatches(job: *HSlice, reader: parquet.Reader, picked: []const i32, l
     }
 }
 
+const NumPay = struct {
+    count: u64 = 0,
+    sum_f: f64 = 0,
+    sum_i: i128 = 0,
+    ext_f: f64 = 0,
+    ext_i: i64 = 0,
+    is_float: bool = false,
+    is_date: bool = false,
+    seen: bool = false,
+};
+
+const RunAgg = struct {
+    kind: sql.AggKind,
+    col: i32 = -1,
+    width: u8 = 0,
+    is_float: bool = false,
+    is_date: bool = false,
+    out: DataType = .int64,
+};
+
+const FSumHit = struct { key: i64, sum: f64 };
+
+const SumTop = struct {
+    keep: usize,
+    sum_first: bool,
+    sum_desc: bool,
+    key_desc: bool,
+    sum_used: bool,
+    key_used: bool,
+};
+
+const RunJob = struct {
+    path: []const u8,
+    key_col: i32,
+    key_width: u8,
+    aggs: []const RunAgg,
+    lo: i32,
+    hi: i32,
+    keys: std.ArrayList(i64) = .empty,
+    pays: std.ArrayList(NumPay) = .empty,
+    cancel: ?*CancelState,
+    slow: bool = false,
+    err: ?anyerror = null,
+    top: ?SumTop = null,
+    hits: []FSumHit = &.{},
+    nhit: usize = 0,
+    cur_key: i64 = 0,
+    cur_sum: f64 = 0,
+    saw_cur: bool = false,
+    have_first: bool = false,
+    have_last: bool = false,
+    one_key: bool = false,
+    first_key: i64 = 0,
+    first_sum: f64 = 0,
+    last_key: i64 = 0,
+    last_sum: f64 = 0,
+};
+
+fn sortedIntShape(query: sql.Query) bool {
+    if (query.where != null or query.group_by.len != 1 or query.grouping_sets.len != 0 or query.hasWindow()) return false;
+    if (aggIsDistinct(query) or query.items.len == 0) return false;
+    for (query.items) |item| {
+        switch (item) {
+            .column => |c| if (!colSame(c.name, query.group_by[0])) return false,
+            .agg => |agg| switch (agg.kind) {
+                .count, .sum, .avg, .min, .max => if (agg.kind != .count and agg.arg == null) return false,
+            },
+            else => return false,
+        }
+    }
+    return true;
+}
+
+fn boundsRise(reader: parquet.Reader, col: i32, width: u8) bool {
+    var prev: ?i64 = null;
+    var rg: i32 = 0;
+    const nrg = reader.numRowGroups();
+    while (rg < nrg) : (rg += 1) {
+        const b = reader.columnBounds(rg, col) catch return false;
+        if (b.num_values <= 0) continue;
+        if (b.has_null_count == 0 or b.null_count != 0) return false;
+        if (b.has_min_max == 0 or b.min_exact == 0 or b.max_exact == 0) return false;
+        const mn = readStatInt(b.minBytes(), width) orelse return false;
+        const mx = readStatInt(b.maxBytes(), width) orelse return false;
+        if (mx < mn) return false;
+        if (prev) |p| if (mn < p) return false;
+        prev = mx;
+    }
+    return prev != null;
+}
+
+fn columnAllPresent(reader: parquet.Reader, col: i32) bool {
+    var rg: i32 = 0;
+    const nrg = reader.numRowGroups();
+    while (rg < nrg) : (rg += 1) {
+        const b = reader.columnBounds(rg, col) catch return false;
+        if (b.num_values > 0 and (b.has_null_count == 0 or b.null_count != 0)) return false;
+    }
+    return true;
+}
+
+fn fastSumSpec(query: sql.Query, aggs: []const RunAgg, key_width: u8) ?SumTop {
+    if (key_width != 8 or aggs.len != 1) return null;
+    const agg = aggs[0];
+    if (agg.kind != .sum or !agg.is_float or agg.width != 8) return null;
+    const lim = query.limit orelse return null;
+    const keep_u = (query.offset orelse 0) +| lim;
+    if (keep_u == 0 or keep_u > (1 << 20)) return null;
+    var sum_used = false;
+    var key_used = false;
+    var sum_desc = false;
+    var key_desc = false;
+    var sum_at: usize = 0;
+    var key_at: usize = 0;
+    if (query.order_by.len == 0) return null;
+    for (query.order_by, 0..) |ob, i| {
+        if (colSame(ob.column, query.group_by[0])) {
+            if (key_used) return null;
+            key_used = true;
+            key_desc = ob.desc;
+            key_at = i;
+        } else if (orderAgg(query, ob.column) != null) {
+            if (sum_used) return null;
+            sum_used = true;
+            sum_desc = ob.desc;
+            sum_at = i;
+        } else return null;
+    }
+    if (!sum_used and !key_used) return null;
+    return .{
+        .keep = @intCast(keep_u),
+        .sum_first = sum_used and (!key_used or sum_at < key_at),
+        .sum_desc = sum_desc,
+        .key_desc = key_desc,
+        .sum_used = sum_used,
+        .key_used = key_used,
+    };
+}
+
+fn hitWorse(a: FSumHit, b: FSumHit, top: SumTop) bool {
+    if (top.sum_used and top.key_used and !top.sum_first) {
+        if (a.key != b.key) return if (top.key_desc) a.key < b.key else a.key > b.key;
+        if (a.sum != b.sum) return if (top.sum_desc) a.sum < b.sum else a.sum > b.sum;
+        return false;
+    }
+    if (top.sum_used and a.sum != b.sum) return if (top.sum_desc) a.sum < b.sum else a.sum > b.sum;
+    if (top.key_used and a.key != b.key) return if (top.key_desc) a.key < b.key else a.key > b.key;
+    return false;
+}
+
+fn offerSum(hits: []FSumHit, n: *usize, hit: FSumHit, top: SumTop) void {
+    if (n.* < hits.len) {
+        hits[n.*] = hit;
+        n.* += 1;
+        var i = n.* - 1;
+        while (i > 0) {
+            const parent = (i - 1) / 2;
+            if (!hitWorse(hits[i], hits[parent], top)) break;
+            std.mem.swap(FSumHit, &hits[parent], &hits[i]);
+            i = parent;
+        }
+        return;
+    }
+    if (!hitWorse(hits[0], hit, top)) return;
+    hits[0] = hit;
+    var i: usize = 0;
+    while (true) {
+        var worst = i;
+        const left = i * 2 + 1;
+        const right = left + 1;
+        if (left < n.* and hitWorse(hits[left], hits[worst], top)) worst = left;
+        if (right < n.* and hitWorse(hits[right], hits[worst], top)) worst = right;
+        if (worst == i) break;
+        std.mem.swap(FSumHit, &hits[worst], &hits[i]);
+        i = worst;
+    }
+}
+
+fn hitBefore(top: SumTop, a: FSumHit, b: FSumHit) bool {
+    return hitWorse(b, a, top);
+}
+
+fn absorbTop(job: *RunJob, pending: *?FSumHit, hits: []FSumHit, n: *usize, top: SumTop) void {
+    if (!job.have_first) return;
+    if (job.one_key) {
+        if (pending.*) |*p| {
+            if (p.key == job.first_key) {
+                p.sum += job.first_sum;
+                return;
+            }
+            offerSum(hits, n, p.*, top);
+        }
+        pending.* = .{ .key = job.first_key, .sum = job.first_sum };
+        return;
+    }
+    var first = FSumHit{ .key = job.first_key, .sum = job.first_sum };
+    if (pending.*) |p| {
+        if (p.key == first.key) first.sum += p.sum else offerSum(hits, n, p, top);
+        pending.* = null;
+    }
+    offerSum(hits, n, first, top);
+    for (job.hits[0..job.nhit]) |h| offerSum(hits, n, h, top);
+    if (job.have_last) pending.* = .{ .key = job.last_key, .sum = job.last_sum };
+}
+
+fn runTopSum(job: *RunJob, top: SumTop) !void {
+    const heap = std.heap.smp_allocator;
+    var reader = try parquet.openLocalPath(heap, job.path);
+    defer reader.close();
+    var cols = [2]i32{ job.key_col, job.aggs[0].col };
+    var none: [0]u8 = .{};
+    var slice = RgSlice{ .lo = job.lo, .hi = job.hi, .where = null, .stats = null, .seen = &none };
+    var hook = parquet.RgHook{ .keep = keepRowGroupSlice, .user = &slice };
+    var br = try reader.openBatchFilteredThread(&cols, 262144, &hook, false, true, false);
+    defer br.close();
+    job.hits = try heap.alloc(FSumHit, top.keep);
+    while (try br.next()) |rb_val| {
+        try checkCancel();
+        var rb = rb_val;
+        defer rb.deinit();
+        if (rb.numRows() <= 0) continue;
+        const keyv = try rb.columnValues(0);
+        const valv = try rb.columnValues(1);
+        if (keyv.n <= 0) continue;
+        const kn: usize = @intCast(keyv.n);
+        if (@as(usize, @intCast(@max(valv.n, 0))) != kn) return error.ParquetOpenFailed;
+        const kb = keyv.ptr[0 .. kn * 8];
+        const vb = valv.ptr[0 .. kn * 8];
+        var i: usize = 0;
+        var cur = job.cur_key;
+        var sum = job.cur_sum;
+        var have = job.saw_cur;
+        while (i < kn) : (i += 1) {
+            const k = std.mem.readInt(i64, kb[i * 8 ..][0..8], .little);
+            const v: f64 = @bitCast(std.mem.readInt(u64, vb[i * 8 ..][0..8], .little));
+            if (have and k != cur) {
+                if (k < cur) {
+                    job.slow = true;
+                    return;
+                }
+                if (!job.have_first) {
+                    job.first_key = cur;
+                    job.first_sum = sum;
+                    job.have_first = true;
+                } else offerSum(job.hits, &job.nhit, .{ .key = cur, .sum = sum }, top);
+                sum = 0;
+            }
+            have = true;
+            cur = k;
+            sum += v;
+        }
+        job.cur_key = cur;
+        job.cur_sum = sum;
+        job.saw_cur = have;
+    }
+    if (!job.saw_cur) return;
+    if (!job.have_first) {
+        job.first_key = job.cur_key;
+        job.first_sum = job.cur_sum;
+        job.have_first = true;
+        job.one_key = true;
+    } else {
+        job.last_key = job.cur_key;
+        job.last_sum = job.cur_sum;
+        job.have_last = true;
+    }
+}
+
+fn runJob(job: *RunJob) error{Canceled}!void {
+    bindCancel(job.cancel);
+    defer bindCancel(null);
+    runJobInner(job) catch |err| switch (err) {
+        error.QueryCanceled => return error.Canceled,
+        else => job.err = err,
+    };
+}
+
+fn runJobInner(job: *RunJob) !void {
+    if (job.top) |top| {
+        try runTopSum(job, top);
+        return;
+    }
+    const heap = std.heap.smp_allocator;
+    var reader = try parquet.openLocalPath(heap, job.path);
+    defer reader.close();
+    var cols: std.ArrayList(i32) = .empty;
+    defer cols.deinit(heap);
+    try cols.append(heap, job.key_col);
+    for (job.aggs) |agg| if (agg.col >= 0) try cols.append(heap, agg.col);
+    var none: [0]u8 = .{};
+    var slice = RgSlice{ .lo = job.lo, .hi = job.hi, .where = null, .stats = null, .seen = &none };
+    var hook = parquet.RgHook{ .keep = keepRowGroupSlice, .user = &slice };
+    var br = try reader.openBatchFilteredThread(cols.items, 262144, &hook, false, true, false);
+    defer br.close();
+    var have = false;
+    var cur: i64 = 0;
+    const running = try heap.alloc(NumPay, job.aggs.len);
+    defer heap.free(running);
+    @memset(running, .{});
+    while (try br.next()) |rb_val| {
+        try checkCancel();
+        var rb = rb_val;
+        defer rb.deinit();
+        if (rb.numRows() <= 0) continue;
+        const keyv = try rb.columnValues(0);
+        if (keyv.n <= 0) continue;
+        const kn: usize = @intCast(keyv.n);
+        if (keyv.nulls != null and bitmapHasNull(keyv.nulls, kn)) {
+            job.slow = true;
+            return;
+        }
+        const key_bytes = keyv.ptr[0 .. kn * job.key_width];
+        var meas = try heap.alloc(struct { bytes: []const u8, nulls: ?[*]const u8, width: u8 }, job.aggs.len);
+        defer heap.free(meas);
+        var batch_i: i32 = 1;
+        for (job.aggs, 0..) |agg, ai| {
+            if (agg.col < 0) {
+                meas[ai] = .{ .bytes = &.{}, .nulls = null, .width = 0 };
+                continue;
+            }
+            const vals = try rb.columnValues(batch_i);
+            batch_i += 1;
+            const n: usize = @intCast(@max(vals.n, 0));
+            if (n != kn) return error.ParquetOpenFailed;
+            meas[ai] = .{
+                .bytes = if (n == 0) &.{} else vals.ptr[0 .. n * agg.width],
+                .nulls = vals.nulls,
+                .width = agg.width,
+            };
+        }
+        var row: usize = 0;
+        while (row < kn) : (row += 1) {
+            if ((row & 8191) == 0) try pollCancel();
+            const off = row * job.key_width;
+            const key: i64 = if (job.key_width == 4)
+                @as(i64, std.mem.readInt(i32, key_bytes[off..][0..4], .little))
+            else
+                std.mem.readInt(i64, key_bytes[off..][0..8], .little);
+            if (have and key < cur) {
+                job.slow = true;
+                return;
+            }
+            if (have and key != cur) {
+                try job.keys.append(heap, cur);
+                try job.pays.appendSlice(heap, running);
+                @memset(running, .{});
+            }
+            have = true;
+            cur = key;
+            for (job.aggs, meas, 0..) |agg, mv, ai| {
+                if (agg.col >= 0 and arrowIsNull(mv.nulls, row)) continue;
+                const voff = row * mv.width;
+                switch (agg.kind) {
+                    .count => {
+                        running[ai].count += 1;
+                        running[ai].seen = true;
+                    },
+                    .sum, .avg => {
+                        if (agg.is_float) {
+                            const fv: f64 = if (mv.width == 4)
+                                @as(f32, @bitCast(std.mem.readInt(u32, mv.bytes[voff..][0..4], .little)))
+                            else
+                                @bitCast(std.mem.readInt(u64, mv.bytes[voff..][0..8], .little));
+                            running[ai].sum_f += fv;
+                            running[ai].is_float = true;
+                        } else {
+                            const iv: i64 = if (mv.width == 4)
+                                std.mem.readInt(i32, mv.bytes[voff..][0..4], .little)
+                            else
+                                std.mem.readInt(i64, mv.bytes[voff..][0..8], .little);
+                            running[ai].sum_i += iv;
+                        }
+                        running[ai].count += 1;
+                        running[ai].seen = true;
+                    },
+                    .min, .max => {
+                        if (agg.is_float) {
+                            const fv: f64 = if (mv.width == 4)
+                                @as(f32, @bitCast(std.mem.readInt(u32, mv.bytes[voff..][0..4], .little)))
+                            else
+                                @bitCast(std.mem.readInt(u64, mv.bytes[voff..][0..8], .little));
+                            if (!running[ai].seen or (agg.kind == .min and fv < running[ai].ext_f) or (agg.kind == .max and fv > running[ai].ext_f))
+                                running[ai].ext_f = fv;
+                            running[ai].is_float = true;
+                        } else {
+                            const iv: i64 = if (mv.width == 4)
+                                std.mem.readInt(i32, mv.bytes[voff..][0..4], .little)
+                            else
+                                std.mem.readInt(i64, mv.bytes[voff..][0..8], .little);
+                            if (!running[ai].seen or (agg.kind == .min and iv < running[ai].ext_i) or (agg.kind == .max and iv > running[ai].ext_i))
+                                running[ai].ext_i = iv;
+                            running[ai].is_date = agg.is_date;
+                        }
+                        running[ai].count += 1;
+                        running[ai].seen = true;
+                    },
+                }
+            }
+        }
+    }
+    if (have) {
+        try job.keys.append(heap, cur);
+        try job.pays.appendSlice(heap, running);
+    }
+}
+
+fn combinePay(dst: *NumPay, src: NumPay, agg: RunAgg) void {
+    switch (agg.kind) {
+        .count => {
+            dst.count += src.count;
+            dst.seen = dst.seen or src.seen;
+        },
+        .sum, .avg => {
+            dst.count += src.count;
+            dst.sum_f += src.sum_f;
+            dst.sum_i += src.sum_i;
+            dst.is_float = dst.is_float or src.is_float;
+            dst.seen = dst.seen or src.seen;
+        },
+        .min => {
+            dst.count += src.count;
+            if (!src.seen) return;
+            if (!dst.seen or (agg.is_float and src.ext_f < dst.ext_f) or (!agg.is_float and src.ext_i < dst.ext_i)) {
+                dst.ext_f = src.ext_f;
+                dst.ext_i = src.ext_i;
+            }
+            dst.is_float = agg.is_float;
+            dst.is_date = agg.is_date;
+            dst.seen = true;
+        },
+        .max => {
+            dst.count += src.count;
+            if (!src.seen) return;
+            if (!dst.seen or (agg.is_float and src.ext_f > dst.ext_f) or (!agg.is_float and src.ext_i > dst.ext_i)) {
+                dst.ext_f = src.ext_f;
+                dst.ext_i = src.ext_i;
+            }
+            dst.is_float = agg.is_float;
+            dst.is_date = agg.is_date;
+            dst.seen = true;
+        },
+    }
+}
+
+fn sortedIntGroups(
+    allocator: std.mem.Allocator,
+    t: vfs.Transport,
+    files: []const iceberg.DataFile,
+    query: sql.Query,
+    acc: *GroupAcc,
+    stats: ?*ScanStats,
+) !bool {
+    if (comptime builtin.cpu.arch == .wasm32 or builtin.single_threaded) return false;
+    if (!sortedIntShape(query) or filesHaveDeletes(files) or files.len == 0) return false;
+    const heap = std.heap.smp_allocator;
+    const nagg = countAggs(query);
+    const aggs = try heap.alloc(RunAgg, nagg);
+    defer heap.free(aggs);
+    var key_col: i32 = 0;
+    var key_width: u8 = 0;
+    var key_dt: DataType = .int64;
+    var key_date = false;
+    var values_clean = true;
+    var planned = false;
+    for (files) |file| {
+        if (file.format != .parquet or file.bytes != null or aws.isRemote(file.path)) return false;
+        var reader = try parquet.openLocation(allocator, t, file.path);
+        defer reader.close();
+        var found_key = false;
+        var col_i: i32 = 0;
+        while (col_i < reader.numColumns()) : (col_i += 1) {
+            const meta = reader.column(col_i) orelse continue;
+            if (!colSame(meta.name, query.group_by[0])) continue;
+            if (!numericFileCol(reader, col_i) or reader.columnRepLevel(col_i) != 0) return false;
+            const width: u8 = switch (meta.physical_type) {
+                .int32 => 4,
+                .int64 => 8,
+                else => return false,
+            };
+            if (!boundsRise(reader, col_i, width)) return false;
+            if (!planned) {
+                key_col = col_i;
+                key_width = width;
+                key_dt = if (width == 4) .int32 else .int64;
+                const logical = parquet.columnLogical(reader, col_i);
+                key_date = @as(parquet.LogicalId, @enumFromInt(logical.id)) == .date;
+            } else if (key_col != col_i or key_width != width) return false;
+            found_key = true;
+            break;
+        }
+        if (!found_key) return false;
+        var ai: usize = 0;
+        for (query.items) |item| {
+            if (item != .agg) continue;
+            const agg = item.agg;
+            if (agg.kind == .count and agg.arg == null) {
+                if (!planned) aggs[ai] = .{ .kind = .count, .out = .int64 };
+                ai += 1;
+                continue;
+            }
+            const name = agg.arg orelse return false;
+            var mc: i32 = 0;
+            var found = false;
+            while (mc < reader.numColumns()) : (mc += 1) {
+                const meta = reader.column(mc) orelse continue;
+                if (!colSame(meta.name, name)) continue;
+                if (reader.columnRepLevel(mc) != 0) return false;
+                const logical = parquet.columnLogical(reader, mc);
+                const lid: parquet.LogicalId = @enumFromInt(logical.id);
+                if (lid == .decimal or lid == .timestamp or lid == .uuid) return false;
+                const width: u8 = switch (meta.physical_type) {
+                    .int32 => 4,
+                    .int64 => 8,
+                    .float => 4,
+                    .double => 8,
+                    else => return false,
+                };
+                const is_float = meta.physical_type == .float or meta.physical_type == .double;
+                const is_date = lid == .date;
+                const out: DataType = switch (agg.kind) {
+                    .count => .int64,
+                    .avg => .float64,
+                    .sum => if (is_float) .float64 else .int64,
+                    .min, .max => switch (meta.physical_type) {
+                        .int32 => .int32,
+                        .int64 => .int64,
+                        .float => .float32,
+                        .double => .float64,
+                        else => return false,
+                    },
+                };
+                if (!planned) {
+                    aggs[ai] = .{
+                        .kind = agg.kind,
+                        .col = mc,
+                        .width = width,
+                        .is_float = is_float,
+                        .is_date = is_date,
+                        .out = out,
+                    };
+                } else if (aggs[ai].col != mc or aggs[ai].width != width or aggs[ai].kind != agg.kind) return false;
+                if (!columnAllPresent(reader, mc)) values_clean = false;
+                found = true;
+                break;
+            }
+            if (!found) return false;
+            ai += 1;
+        }
+        planned = true;
+    }
+    if (!planned) return false;
+    const top_opt: ?SumTop = if (values_clean) fastSumSpec(query, aggs, key_width) else null;
+
+    var merged_keys: std.ArrayList(i64) = .empty;
+    var merged_pays: std.ArrayList(NumPay) = .empty;
+    errdefer merged_keys.deinit(heap);
+    errdefer merged_pays.deinit(heap);
+    var top_hits: []FSumHit = &.{};
+    var top_n: usize = 0;
+    var pending: ?FSumHit = null;
+    if (top_opt) |spec| top_hits = try heap.alloc(FSumHit, spec.keep);
+    defer if (top_hits.len > 0) heap.free(top_hits);
+    for (files) |file| {
+        var reader = try parquet.openLocation(allocator, t, file.path);
+        defer reader.close();
+        const nrg = reader.numRowGroups();
+        if (nrg <= 0) {
+            if (stats) |s| s.files_opened += 1;
+            continue;
+        }
+        const width_n = @min(scanWidth(), @as(usize, @intCast(nrg)));
+        const groups: i32 = @intCast((@as(usize, @intCast(nrg)) + width_n - 1) / width_n);
+        const jobs = try heap.alloc(RunJob, width_n);
+        defer heap.free(jobs);
+        for (jobs, 0..) |*job, w| {
+            const lo: i32 = @intCast(w * @as(usize, @intCast(groups)));
+            var hi: i32 = lo + groups;
+            if (hi > nrg) hi = nrg;
+            job.* = .{
+                .path = file.path,
+                .key_col = key_col,
+                .key_width = key_width,
+                .aggs = aggs,
+                .lo = lo,
+                .hi = hi,
+                .cancel = bound_cancel,
+                .top = top_opt,
+            };
+        }
+        defer for (jobs) |*job| {
+            job.keys.deinit(heap);
+            job.pays.deinit(heap);
+            if (job.hits.len > 0) heap.free(job.hits);
+        };
+        var group: std.Io.Group = .init;
+        var joined = false;
+        defer if (!joined) group.cancel(t.io);
+        for (jobs) |*job| {
+            group.concurrent(t.io, runJob, .{job}) catch |err| switch (err) {
+                error.ConcurrencyUnavailable => try runJobInner(job),
+            };
+        }
+        group.await(t.io) catch |err| {
+            joined = true;
+            if (err == error.Canceled) return error.QueryCanceled;
+            return err;
+        };
+        joined = true;
+        for (jobs) |job| {
+            if (job.err) |e| return e;
+            if (job.slow) return false;
+        }
+        if (stats) |s| s.files_opened += 1;
+        if (top_opt) |spec| {
+            for (jobs) |*job| absorbTop(job, &pending, top_hits, &top_n, spec);
+        } else for (jobs) |*job| {
+            var ri: usize = 0;
+            while (ri < job.keys.items.len) : (ri += 1) {
+                const key = job.keys.items[ri];
+                const src = job.pays.items[ri * nagg ..][0..nagg];
+                if (merged_keys.items.len > 0 and merged_keys.items[merged_keys.items.len - 1] == key) {
+                    const base = (merged_keys.items.len - 1) * nagg;
+                    for (aggs, 0..) |agg, ai| combinePay(&merged_pays.items[base + ai], src[ai], agg);
+                } else if (merged_keys.items.len > 0 and key < merged_keys.items[merged_keys.items.len - 1]) {
+                    return false;
+                } else {
+                    try merged_keys.append(heap, key);
+                    try merged_pays.appendSlice(heap, src);
+                }
+            }
+            job.keys.deinit(heap);
+            job.pays.deinit(heap);
+            job.keys = .empty;
+            job.pays = .empty;
+        }
+    }
+    if (top_opt) |spec| {
+        if (pending) |p| offerSum(top_hits, &top_n, p, spec);
+        std.mem.sort(FSumHit, top_hits[0..top_n], spec, hitBefore);
+        acc.kind = .runs;
+        acc.key_dt = key_dt;
+        acc.key_date = key_date;
+        acc.sum_float = true;
+        acc.run_keys = try heap.alloc(i64, top_n);
+        acc.run_pay = try heap.alloc(NumPay, top_n);
+        for (top_hits[0..top_n], 0..) |h, i| {
+            acc.run_keys[i] = h.key;
+            acc.run_pay[i] = .{ .sum_f = h.sum, .count = 1, .is_float = true, .seen = true };
+        }
+        acc.run_desc = try allocator.dupe(RunAgg, aggs);
+        merged_keys.deinit(heap);
+        merged_pays.deinit(heap);
+        return true;
+    }
+    acc.kind = .runs;
+    acc.key_dt = key_dt;
+    acc.key_date = key_date;
+    acc.sum_float = blk: {
+        for (aggs) |agg| if (agg.is_float) break :blk true;
+        break :blk false;
+    };
+    acc.run_keys = try merged_keys.toOwnedSlice(heap);
+    acc.run_pay = try merged_pays.toOwnedSlice(heap);
+    acc.run_desc = try allocator.dupe(RunAgg, aggs);
+    return true;
+}
+
+/// Float slots, not a hash entry, while the integer domain stays inside 4,194,304 keys.
+const dense_sum_span: u64 = 1 << 22;
+
+const DenseJob = struct {
+    path: []const u8,
+    key_col: i32,
+    key_width: u8,
+    val_col: i32,
+    lo: i32,
+    hi: i32,
+    min: i64,
+    span: u64,
+    sums: []f64 = &.{},
+    bits: []u64 = &.{},
+    cancel: ?*CancelState,
+    slow: bool = false,
+    err: ?anyerror = null,
+};
+
+fn sumSpan(min: i64, max: i64) ?u64 {
+    if (max < min) return 0;
+    const span: i128 = @as(i128, max) - @as(i128, min) + 1;
+    if (span <= 0 or span > dense_sum_span) return null;
+    return @intCast(span);
+}
+
+fn denseSumJob(job: *DenseJob) error{Canceled}!void {
+    bindCancel(job.cancel);
+    defer bindCancel(null);
+    denseSumJobInner(job) catch |err| switch (err) {
+        error.QueryCanceled => return error.Canceled,
+        else => job.err = err,
+    };
+}
+
+fn denseSumJobInner(job: *DenseJob) !void {
+    const heap = std.heap.smp_allocator;
+    const span: usize = @intCast(job.span);
+    job.sums = try heap.alloc(f64, span);
+    @memset(job.sums, 0);
+    const nwords = (span + 63) / 64;
+    job.bits = try heap.alloc(u64, nwords);
+    @memset(job.bits, 0);
+    var reader = try parquet.openLocalPath(heap, job.path);
+    defer reader.close();
+    var cols = [2]i32{ job.key_col, job.val_col };
+    var none: [0]u8 = .{};
+    var slice = RgSlice{ .lo = job.lo, .hi = job.hi, .where = null, .stats = null, .seen = &none };
+    var hook = parquet.RgHook{ .keep = keepRowGroupSlice, .user = &slice };
+    var br = try reader.openBatchFilteredThread(&cols, 262144, &hook, false, true, false);
+    defer br.close();
+    while (try br.next()) |rb_val| {
+        try checkCancel();
+        var rb = rb_val;
+        defer rb.deinit();
+        if (rb.numRows() <= 0) continue;
+        const keyv = try rb.columnValues(0);
+        const valv = try rb.columnValues(1);
+        if (keyv.n <= 0) continue;
+        const kn: usize = @intCast(keyv.n);
+        if (@as(usize, @intCast(@max(valv.n, 0))) != kn) return error.ParquetOpenFailed;
+        const kb = keyv.ptr[0 .. kn * job.key_width];
+        const vb = valv.ptr[0 .. kn * 8];
+        var row: usize = 0;
+        while (row < kn) : (row += 1) {
+            if ((row & 8191) == 0) try pollCancel();
+            const koff = row * job.key_width;
+            const key: i64 = if (job.key_width == 4)
+                @as(i64, std.mem.readInt(i32, kb[koff..][0..4], .little))
+            else
+                std.mem.readInt(i64, kb[koff..][0..8], .little);
+            if (key < job.min) {
+                job.slow = true;
+                return;
+            }
+            const delta: u64 = @intCast(key - job.min);
+            if (delta >= job.span) {
+                job.slow = true;
+                return;
+            }
+            const v: f64 = @bitCast(std.mem.readInt(u64, vb[row * 8 ..][0..8], .little));
+            const di: usize = @intCast(delta);
+            job.sums[di] += v;
+            job.bits[di >> 6] |= @as(u64, 1) << @truncate(di);
+        }
+    }
+}
+
+fn denseSumGroups(
+    allocator: std.mem.Allocator,
+    t: vfs.Transport,
+    files: []const iceberg.DataFile,
+    query: sql.Query,
+    acc: *GroupAcc,
+    stats: ?*ScanStats,
+) !bool {
+    if (comptime builtin.cpu.arch == .wasm32 or builtin.single_threaded) return false;
+    if (!sortedIntShape(query) or filesHaveDeletes(files) or files.len == 0) return false;
+    const heap = std.heap.smp_allocator;
+    var key_col: i32 = 0;
+    var key_width: u8 = 0;
+    var key_dt: DataType = .int64;
+    var key_date = false;
+    var val_col: i32 = 0;
+    var gmin: i64 = 0;
+    var gmax: i64 = 0;
+    var saw_dom = false;
+    var planned = false;
+    var agg_desc: RunAgg = .{ .kind = .sum, .out = .float64, .is_float = true };
+    for (files) |file| {
+        if (file.format != .parquet or file.bytes != null or aws.isRemote(file.path)) return false;
+        var reader = try parquet.openLocation(allocator, t, file.path);
+        defer reader.close();
+        var found_key = false;
+        var col_i: i32 = 0;
+        while (col_i < reader.numColumns()) : (col_i += 1) {
+            const meta = reader.column(col_i) orelse continue;
+            if (!colSame(meta.name, query.group_by[0])) continue;
+            if (!numericFileCol(reader, col_i) or reader.columnRepLevel(col_i) != 0) return false;
+            const width: u8 = switch (meta.physical_type) {
+                .int32 => 4,
+                .int64 => 8,
+                else => return false,
+            };
+            if (!columnAllPresent(reader, col_i)) return false;
+            const dom = intDomain(reader, col_i, width) orelse return false;
+            if (!planned) {
+                key_col = col_i;
+                key_width = width;
+                key_dt = if (width == 4) .int32 else .int64;
+                const logical = parquet.columnLogical(reader, col_i);
+                key_date = @as(parquet.LogicalId, @enumFromInt(logical.id)) == .date;
+            } else if (key_col != col_i or key_width != width) return false;
+            if (!saw_dom or dom.min < gmin) gmin = dom.min;
+            if (!saw_dom or dom.max > gmax) gmax = dom.max;
+            saw_dom = true;
+            found_key = true;
+            break;
+        }
+        if (!found_key) return false;
+        var nagg: usize = 0;
+        for (query.items) |item| {
+            if (item != .agg) continue;
+            nagg += 1;
+            if (nagg > 1) return false;
+            const agg = item.agg;
+            if (agg.kind != .sum) return false;
+            const name = agg.arg orelse return false;
+            var mc: i32 = 0;
+            var found = false;
+            while (mc < reader.numColumns()) : (mc += 1) {
+                const meta = reader.column(mc) orelse continue;
+                if (!colSame(meta.name, name)) continue;
+                if (reader.columnRepLevel(mc) != 0) return false;
+                const logical = parquet.columnLogical(reader, mc);
+                const lid: parquet.LogicalId = @enumFromInt(logical.id);
+                if (lid == .decimal or lid == .timestamp or lid == .uuid) return false;
+                if (meta.physical_type != .double) return false;
+                if (!columnAllPresent(reader, mc)) return false;
+                if (!planned) {
+                    val_col = mc;
+                    agg_desc = .{ .kind = .sum, .col = mc, .width = 8, .is_float = true, .out = .float64 };
+                } else if (val_col != mc) return false;
+                found = true;
+                break;
+            }
+            if (!found) return false;
+        }
+        if (nagg != 1) return false;
+        planned = true;
+    }
+    if (!planned or !saw_dom) return false;
+    const span = sumSpan(gmin, gmax) orelse return false;
+    const spec = fastSumSpec(query, &.{agg_desc}, key_width);
+    if (span == 0) {
+        acc.kind = .runs;
+        acc.key_dt = key_dt;
+        acc.key_date = key_date;
+        acc.sum_float = true;
+        acc.run_desc = try allocator.dupe(RunAgg, &.{agg_desc});
+        return true;
+    }
+
+    const total = try heap.alloc(f64, @intCast(span));
+    defer heap.free(total);
+    @memset(total, 0);
+    const nwords = (@as(usize, @intCast(span)) + 63) / 64;
+    const seen = try heap.alloc(u64, nwords);
+    defer heap.free(seen);
+    @memset(seen, 0);
+
+    for (files) |file| {
+        var reader = try parquet.openLocation(allocator, t, file.path);
+        defer reader.close();
+        const nrg = reader.numRowGroups();
+        if (nrg <= 0) {
+            if (stats) |s| s.files_opened += 1;
+            continue;
+        }
+        const width_n = @min(scanWidth(), @as(usize, @intCast(nrg)));
+        const groups: i32 = @intCast((@as(usize, @intCast(nrg)) + width_n - 1) / width_n);
+        const jobs = try heap.alloc(DenseJob, width_n);
+        defer heap.free(jobs);
+        for (jobs, 0..) |*job, w| {
+            const lo: i32 = @intCast(w * @as(usize, @intCast(groups)));
+            var hi: i32 = lo + groups;
+            if (hi > nrg) hi = nrg;
+            job.* = .{
+                .path = file.path,
+                .key_col = key_col,
+                .key_width = key_width,
+                .val_col = val_col,
+                .lo = lo,
+                .hi = hi,
+                .min = gmin,
+                .span = span,
+                .cancel = bound_cancel,
+            };
+        }
+        defer for (jobs) |*job| {
+            if (job.sums.len > 0) heap.free(job.sums);
+            if (job.bits.len > 0) heap.free(job.bits);
+        };
+        var group: std.Io.Group = .init;
+        var joined = false;
+        defer if (!joined) group.cancel(t.io);
+        for (jobs) |*job| {
+            group.concurrent(t.io, denseSumJob, .{job}) catch |err| switch (err) {
+                error.ConcurrencyUnavailable => try denseSumJobInner(job),
+            };
+        }
+        group.await(t.io) catch |err| {
+            joined = true;
+            if (err == error.Canceled) return error.QueryCanceled;
+            return err;
+        };
+        joined = true;
+        for (jobs) |job| {
+            if (job.err) |e| return e;
+            if (job.slow) return false;
+        }
+        if (stats) |s| s.files_opened += 1;
+        for (jobs) |job| {
+            for (total, job.sums) |*dst, src| dst.* += src;
+            for (seen, job.bits) |*dst, src| dst.* |= src;
+        }
+    }
+
+    if (spec) |top| {
+        var hits = try heap.alloc(FSumHit, top.keep);
+        defer heap.free(hits);
+        var nh: usize = 0;
+        var i: usize = 0;
+        while (i < span) : (i += 1) {
+            if ((seen[i >> 6] & (@as(u64, 1) << @truncate(i))) == 0) continue;
+            offerSum(hits, &nh, .{ .key = gmin + @as(i64, @intCast(i)), .sum = total[i] }, top);
+        }
+        std.mem.sort(FSumHit, hits[0..nh], top, hitBefore);
+        acc.kind = .runs;
+        acc.key_dt = key_dt;
+        acc.key_date = key_date;
+        acc.sum_float = true;
+        acc.run_keys = try heap.alloc(i64, nh);
+        acc.run_pay = try heap.alloc(NumPay, nh);
+        for (hits[0..nh], 0..) |h, ri| {
+            acc.run_keys[ri] = h.key;
+            acc.run_pay[ri] = .{ .sum_f = h.sum, .count = 1, .is_float = true, .seen = true };
+        }
+        acc.run_desc = try allocator.dupe(RunAgg, &.{agg_desc});
+        return true;
+    }
+
+    var nseen: usize = 0;
+    for (seen) |w| nseen += @popCount(w);
+    acc.kind = .runs;
+    acc.key_dt = key_dt;
+    acc.key_date = key_date;
+    acc.sum_float = true;
+    acc.run_keys = try heap.alloc(i64, nseen);
+    acc.run_pay = try heap.alloc(NumPay, nseen);
+    var ri: usize = 0;
+    var i: usize = 0;
+    while (i < span) : (i += 1) {
+        if ((seen[i >> 6] & (@as(u64, 1) << @truncate(i))) == 0) continue;
+        acc.run_keys[ri] = gmin + @as(i64, @intCast(i));
+        acc.run_pay[ri] = .{ .sum_f = total[i], .count = 1, .is_float = true, .seen = true };
+        ri += 1;
+    }
+    acc.run_desc = try allocator.dupe(RunAgg, &.{agg_desc});
+    return true;
+}
+
+const CountJob = struct {
+    path: []const u8,
+    key_col: i32,
+    key_width: u8,
+    lo: i32,
+    hi: i32,
+    min: i64,
+    span: u64,
+    counts: []u64 = &.{},
+    bits: []u64 = &.{},
+    cancel: ?*CancelState,
+    slow: bool = false,
+    err: ?anyerror = null,
+};
+
+fn denseCountJob(job: *CountJob) error{Canceled}!void {
+    bindCancel(job.cancel);
+    defer bindCancel(null);
+    denseCountJobInner(job) catch |err| switch (err) {
+        error.QueryCanceled => return error.Canceled,
+        else => job.err = err,
+    };
+}
+
+fn denseCountJobInner(job: *CountJob) !void {
+    const heap = std.heap.smp_allocator;
+    const span: usize = @intCast(job.span);
+    job.counts = try heap.alloc(u64, span);
+    @memset(job.counts, 0);
+    const nwords = (span + 63) / 64;
+    job.bits = try heap.alloc(u64, nwords);
+    @memset(job.bits, 0);
+    var reader = try parquet.openLocalPath(heap, job.path);
+    defer reader.close();
+    var cols = [1]i32{job.key_col};
+    var none: [0]u8 = .{};
+    var slice = RgSlice{ .lo = job.lo, .hi = job.hi, .where = null, .stats = null, .seen = &none };
+    var hook = parquet.RgHook{ .keep = keepRowGroupSlice, .user = &slice };
+    var br = try reader.openBatchFilteredThread(&cols, 262144, &hook, false, true, false);
+    defer br.close();
+    while (try br.next()) |rb_val| {
+        try checkCancel();
+        var rb = rb_val;
+        defer rb.deinit();
+        if (rb.numRows() <= 0) continue;
+        const keyv = try rb.columnValues(0);
+        if (keyv.n <= 0) continue;
+        const kn: usize = @intCast(keyv.n);
+        if (keyv.nulls != null and bitmapHasNull(keyv.nulls, kn)) {
+            job.slow = true;
+            return;
+        }
+        const kb = keyv.ptr[0 .. kn * job.key_width];
+        var row: usize = 0;
+        while (row < kn) : (row += 1) {
+            if ((row & 8191) == 0) try pollCancel();
+            const koff = row * job.key_width;
+            const key: i64 = if (job.key_width == 4)
+                @as(i64, std.mem.readInt(i32, kb[koff..][0..4], .little))
+            else
+                std.mem.readInt(i64, kb[koff..][0..8], .little);
+            if (key < job.min) {
+                job.slow = true;
+                return;
+            }
+            const delta: u64 = @intCast(key - job.min);
+            if (delta >= job.span) {
+                job.slow = true;
+                return;
+            }
+            const di: usize = @intCast(delta);
+            job.counts[di] += 1;
+            job.bits[di >> 6] |= @as(u64, 1) << @truncate(di);
+        }
+    }
+}
+
+fn denseCountGroups(
+    allocator: std.mem.Allocator,
+    t: vfs.Transport,
+    files: []const iceberg.DataFile,
+    query: sql.Query,
+    acc: *GroupAcc,
+    stats: ?*ScanStats,
+) !bool {
+    if (comptime builtin.cpu.arch == .wasm32 or builtin.single_threaded) return false;
+    if (!sortedIntShape(query) or filesHaveDeletes(files) or files.len == 0) return false;
+    var ncount: usize = 0;
+    for (query.items) |item| {
+        if (item != .agg) continue;
+        ncount += 1;
+        if (ncount > 1 or item.agg.kind != .count or item.agg.arg != null) return false;
+    }
+    if (ncount != 1) return false;
+    const heap = std.heap.smp_allocator;
+    var key_col: i32 = 0;
+    var key_width: u8 = 0;
+    var key_dt: DataType = .int64;
+    var key_date = false;
+    var gmin: i64 = 0;
+    var gmax: i64 = 0;
+    var saw_dom = false;
+    var planned = false;
+    for (files) |file| {
+        if (file.format != .parquet or file.bytes != null or aws.isRemote(file.path)) return false;
+        var reader = try parquet.openLocation(allocator, t, file.path);
+        defer reader.close();
+        var found_key = false;
+        var col_i: i32 = 0;
+        while (col_i < reader.numColumns()) : (col_i += 1) {
+            const meta = reader.column(col_i) orelse continue;
+            if (!colSame(meta.name, query.group_by[0])) continue;
+            if (!numericFileCol(reader, col_i) or reader.columnRepLevel(col_i) != 0) return false;
+            const width: u8 = switch (meta.physical_type) {
+                .int32 => 4,
+                .int64 => 8,
+                else => return false,
+            };
+            if (!columnAllPresent(reader, col_i)) return false;
+            const dom = intDomain(reader, col_i, width) orelse return false;
+            if (!planned) {
+                key_col = col_i;
+                key_width = width;
+                key_dt = if (width == 4) .int32 else .int64;
+                const logical = parquet.columnLogical(reader, col_i);
+                key_date = @as(parquet.LogicalId, @enumFromInt(logical.id)) == .date;
+            } else if (key_col != col_i or key_width != width) return false;
+            if (!saw_dom or dom.min < gmin) gmin = dom.min;
+            if (!saw_dom or dom.max > gmax) gmax = dom.max;
+            saw_dom = true;
+            found_key = true;
+            break;
+        }
+        if (!found_key) return false;
+        planned = true;
+    }
+    if (!planned or !saw_dom) return false;
+    const span = sumSpan(gmin, gmax) orelse return false;
+    const agg_desc = RunAgg{ .kind = .count, .out = .int64 };
+    if (span == 0) {
+        acc.kind = .runs;
+        acc.key_dt = key_dt;
+        acc.key_date = key_date;
+        acc.run_desc = try allocator.dupe(RunAgg, &.{agg_desc});
+        return true;
+    }
+    const total = try heap.alloc(u64, @intCast(span));
+    defer heap.free(total);
+    @memset(total, 0);
+    const nwords = (@as(usize, @intCast(span)) + 63) / 64;
+    const seen = try heap.alloc(u64, nwords);
+    defer heap.free(seen);
+    @memset(seen, 0);
+    for (files) |file| {
+        var reader = try parquet.openLocation(allocator, t, file.path);
+        defer reader.close();
+        const nrg = reader.numRowGroups();
+        if (nrg <= 0) {
+            if (stats) |s| s.files_opened += 1;
+            continue;
+        }
+        const width_n = @min(scanWidth(), @as(usize, @intCast(nrg)));
+        const groups: i32 = @intCast((@as(usize, @intCast(nrg)) + width_n - 1) / width_n);
+        const jobs = try heap.alloc(CountJob, width_n);
+        defer heap.free(jobs);
+        for (jobs, 0..) |*job, w| {
+            const lo: i32 = @intCast(w * @as(usize, @intCast(groups)));
+            var hi: i32 = lo + groups;
+            if (hi > nrg) hi = nrg;
+            job.* = .{
+                .path = file.path,
+                .key_col = key_col,
+                .key_width = key_width,
+                .lo = lo,
+                .hi = hi,
+                .min = gmin,
+                .span = span,
+                .cancel = bound_cancel,
+            };
+        }
+        defer for (jobs) |*job| {
+            if (job.counts.len > 0) heap.free(job.counts);
+            if (job.bits.len > 0) heap.free(job.bits);
+        };
+        var group: std.Io.Group = .init;
+        var joined = false;
+        defer if (!joined) group.cancel(t.io);
+        for (jobs) |*job| {
+            group.concurrent(t.io, denseCountJob, .{job}) catch |err| switch (err) {
+                error.ConcurrencyUnavailable => try denseCountJobInner(job),
+            };
+        }
+        group.await(t.io) catch |err| {
+            joined = true;
+            if (err == error.Canceled) return error.QueryCanceled;
+            return err;
+        };
+        joined = true;
+        for (jobs) |job| {
+            if (job.err) |e| return e;
+            if (job.slow) return false;
+        }
+        if (stats) |s| s.files_opened += 1;
+        for (jobs) |job| {
+            for (total, job.counts) |*dst, src| dst.* += src;
+            for (seen, job.bits) |*dst, src| dst.* |= src;
+        }
+    }
+    var nseen: usize = 0;
+    for (seen) |w| nseen += @popCount(w);
+    acc.kind = .runs;
+    acc.key_dt = key_dt;
+    acc.key_date = key_date;
+    acc.run_keys = try heap.alloc(i64, nseen);
+    acc.run_pay = try heap.alloc(NumPay, nseen);
+    var ri: usize = 0;
+    var i: usize = 0;
+    while (i < span) : (i += 1) {
+        if ((seen[i >> 6] & (@as(u64, 1) << @truncate(i))) == 0) continue;
+        acc.run_keys[ri] = gmin + @as(i64, @intCast(i));
+        acc.run_pay[ri] = .{ .count = total[i], .seen = true };
+        ri += 1;
+    }
+    acc.run_desc = try allocator.dupe(RunAgg, &.{agg_desc});
+    return true;
+}
+
+fn payState(p: NumPay, agg: RunAgg) AggState {
+    return .{
+        .kind = agg.kind,
+        .count = p.count,
+        .sum_f = p.sum_f,
+        .sum_w = p.sum_i,
+        .min_i = p.ext_i,
+        .max_i = p.ext_i,
+        .min_f = p.ext_f,
+        .max_f = p.ext_f,
+        .is_float = agg.is_float or p.is_float,
+        .is_date = agg.is_date or p.is_date,
+        .inited = p.seen or agg.kind == .count,
+        .wide_sum = !agg.is_float and (agg.kind == .sum or agg.kind == .avg) and !i128FitsI64(p.sum_i),
+    };
+}
+
+fn payOrder(agg: RunAgg, x: NumPay, y: NumPay) std.math.Order {
+    if (agg.kind == .avg) {
+        if (x.count == 0 and y.count == 0) return .eq;
+        if (x.count == 0) return .gt;
+        if (y.count == 0) return .lt;
+        const xa: f64 = if (agg.is_float) x.sum_f else @floatFromInt(x.sum_i);
+        const ya: f64 = if (agg.is_float) y.sum_f else @floatFromInt(y.sum_i);
+        return std.math.order(xa / @as(f64, @floatFromInt(x.count)), ya / @as(f64, @floatFromInt(y.count)));
+    }
+    const xn = agg.kind != .count and !x.seen;
+    const yn = agg.kind != .count and !y.seen;
+    if (xn and yn) return .eq;
+    if (xn) return .gt;
+    if (yn) return .lt;
+    return switch (agg.kind) {
+        .count => std.math.order(x.count, y.count),
+        .sum => if (agg.is_float) std.math.order(x.sum_f, y.sum_f) else std.math.order(x.sum_i, y.sum_i),
+        .avg => unreachable,
+        .min, .max => if (agg.is_float) std.math.order(x.ext_f, y.ext_f) else std.math.order(x.ext_i, y.ext_i),
+    };
+}
+
+fn orderAgg(query: sql.Query, name: []const u8) ?usize {
+    var ai: usize = 0;
+    for (query.items) |item| {
+        switch (item) {
+            .agg => |agg| {
+                if (agg.alias) |al| if (colSame(al, name)) return ai;
+                ai += 1;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn runBefore(acc: *GroupAcc, query: sql.Query, a: usize, b: usize) bool {
+    const nd = acc.run_desc.len;
+    for (query.order_by) |ob| {
+        if (colSame(ob.column, query.group_by[0])) {
+            const ord = std.math.order(acc.run_keys[a], acc.run_keys[b]);
+            if (ord == .eq) continue;
+            return if (ob.desc) ord == .gt else ord == .lt;
+        }
+        const ai = orderAgg(query, ob.column) orelse return false;
+        const ord = payOrder(acc.run_desc[ai], acc.run_pay[a * nd + ai], acc.run_pay[b * nd + ai]);
+        if (ord == .eq) continue;
+        return if (ob.desc) ord == .gt else ord == .lt;
+    }
+    return false;
+}
+
+fn siftUpRun(acc: *GroupAcc, query: sql.Query, heap: []usize, start: usize) void {
+    var i = start;
+    while (i > 0) {
+        const parent = (i - 1) / 2;
+        if (!runBefore(acc, query, heap[parent], heap[i])) break;
+        std.mem.swap(usize, &heap[parent], &heap[i]);
+        i = parent;
+    }
+}
+
+fn siftDownRun(acc: *GroupAcc, query: sql.Query, heap: []usize, start: usize) void {
+    var i = start;
+    while (true) {
+        var worst = i;
+        const left = i * 2 + 1;
+        const right = left + 1;
+        if (left < heap.len and runBefore(acc, query, heap[worst], heap[left])) worst = left;
+        if (right < heap.len and runBefore(acc, query, heap[worst], heap[right])) worst = right;
+        if (worst == i) break;
+        std.mem.swap(usize, &heap[worst], &heap[i]);
+        i = worst;
+    }
+}
+
+/// Indices of the leading rows, already ordered. Null when the sort keys are not the group key or an aggregate alias.
+fn leadingRuns(allocator: std.mem.Allocator, acc: *GroupAcc, query: sql.Query) !?[]usize {
+    if (query.having != null or query.distinct or query.hasWindow() or query.order_by.len == 0) return null;
+    const lim = query.limit orelse return null;
+    const keep_u = (query.offset orelse 0) +| lim;
+    if (keep_u >= acc.run_keys.len) return null;
+    const keep: usize = @intCast(keep_u);
+    for (query.order_by) |ob| {
+        if (colSame(ob.column, query.group_by[0])) continue;
+        if (orderAgg(query, ob.column) == null) return null;
+    }
+    const heap = try allocator.alloc(usize, keep);
+    var n: usize = 0;
+    var row: usize = 0;
+    while (row < acc.run_keys.len) : (row += 1) {
+        if ((row & 8191) == 0) try pollCancel();
+        if (n < keep) {
+            heap[n] = row;
+            n += 1;
+            siftUpRun(acc, query, heap[0..n], n - 1);
+        } else if (runBefore(acc, query, row, heap[0])) {
+            heap[0] = row;
+            siftDownRun(acc, query, heap[0..n], 0);
+        }
+    }
+    var i: usize = 1;
+    while (i < n) : (i += 1) siftUpRun(acc, query, heap[0..n], i);
+    std.mem.sort(usize, heap[0..n], SortRun{ .acc = acc, .query = query }, SortRun.before);
+    return heap[0..n];
+}
+
+const SortRun = struct {
+    acc: *GroupAcc,
+    query: sql.Query,
+    fn before(ctx: SortRun, a: usize, b: usize) bool {
+        return runBefore(ctx.acc, ctx.query, a, b);
+    }
+};
+
+fn finishRuns(allocator: std.mem.Allocator, acc: *GroupAcc, query: sql.Query) !Batch {
+    if (try leadingRuns(allocator, acc, query)) |idx| {
+        defer allocator.free(idx);
+        return finishRunRows(allocator, acc, query, idx);
+    }
+    const all = try allocator.alloc(usize, acc.run_keys.len);
+    defer allocator.free(all);
+    for (all, 0..) |*slot, i| slot.* = i;
+    return finishRunRows(allocator, acc, query, all);
+}
+
+fn finishRunRows(allocator: std.mem.Allocator, acc: *GroupAcc, query: sql.Query, idx: []const usize) !Batch {
+    const n = idx.len;
+    const nd = acc.run_desc.len;
+    const ncols = aggOutLen(query);
+    const out_cols = try allocator.alloc(Column, ncols);
+    var col_i: usize = 0;
+    var agg_i: usize = 0;
+    for (query.items) |item| {
+        switch (item) {
+            .window => {},
+            .column => |c| {
+                const name = c.alias orelse c.name;
+                var col: Column = .{
+                    .name = name,
+                    .data_type = acc.key_dt,
+                    .len = n,
+                    .logical_date = acc.key_date and (acc.key_dt == .int32 or acc.key_dt == .int64),
+                };
+                switch (acc.key_dt) {
+                    .int32 => {
+                        col.i32s = try allocator.alloc(i32, n);
+                        for (idx, 0..) |src, i| col.i32s[i] = @intCast(acc.run_keys[src]);
+                    },
+                    .int64 => {
+                        col.i64s = try allocator.alloc(i64, n);
+                        for (idx, 0..) |src, i| col.i64s[i] = acc.run_keys[src];
+                    },
+                    else => return error.TypeMismatch,
+                }
+                out_cols[col_i] = col;
+                col_i += 1;
+            },
+            .agg => |agg| {
+                const desc = acc.run_desc[agg_i];
+                var template = if (n == 0) payState(.{}, desc) else payState(acc.run_pay[idx[0] * nd + agg_i], desc);
+                if (!desc.is_float and (agg.kind == .sum or agg.kind == .avg)) {
+                    for (idx) |src| {
+                        const p = acc.run_pay[src * nd + agg_i];
+                        if (!i128FitsI64(p.sum_i)) template.wide_sum = true;
+                    }
+                }
+                const dummy: Column = .{
+                    .name = agg.arg orelse "",
+                    .data_type = desc.out,
+                    .len = 0,
+                    .logical_date = desc.is_date,
+                };
+                var col = try finalizeAgg(allocator, template, dummy, try aggName(allocator, agg), n);
+                for (idx, 0..) |src, i| {
+                    const p = acc.run_pay[src * nd + agg_i];
+                    try writeAggCell(&col, payState(p, desc), i, allocator);
+                }
+                out_cols[col_i] = col;
+                col_i += 1;
+                agg_i += 1;
+            },
+            else => return error.UnsupportedSql,
+        }
+    }
+    return .{ .columns = out_cols, .len = n };
+}
+
 fn parallelParquetGroups(
     allocator: std.mem.Allocator,
     t: vfs.Transport,
@@ -5480,7 +7591,7 @@ fn executeHashAgg(
     var vec_aa = std.heap.ArenaAllocator.init(t.allocator);
     defer vec_aa.deinit();
 
-    for (files) |file| {
+    if (try sortedIntGroups(allocator, t, files, query, &acc, stats)) {} else if (try denseSumGroups(allocator, t, files, query, &acc, stats)) {} else if (try denseCountGroups(allocator, t, files, query, &acc, stats)) {} else for (files) |file| {
         try checkCancel();
         if (query.where) |expr| {
             if (iceberg.canSkipFile(file, expr)) {
@@ -5956,6 +8067,7 @@ fn groupedValueType(acc: *GroupAcc, agg_i: usize, kind: sql.AggKind) DataType {
     const groups: []const []AggState = switch (acc.kind) {
         .ints => acc.ints.values(),
         .strs => acc.strs.values(),
+        .runs => &.{},
         .none => &.{},
     };
     for (groups) |sts| {
@@ -5975,10 +8087,12 @@ fn groupedValueType(acc: *GroupAcc, agg_i: usize, kind: sql.AggKind) DataType {
 }
 
 fn finishGroups(allocator: std.mem.Allocator, acc: *GroupAcc, query: sql.Query) !Batch {
+    if (acc.kind == .runs) return finishRuns(allocator, acc, query);
     const n: usize = switch (acc.kind) {
         .none => 0,
         .ints => acc.ints.count(),
         .strs => acc.strs.count(),
+        .runs => 0,
     };
     const ncols = aggOutLen(query);
     const out_cols = try allocator.alloc(Column, ncols);
@@ -6015,6 +8129,7 @@ fn finishGroups(allocator: std.mem.Allocator, acc: *GroupAcc, query: sql.Query) 
                 else switch (acc.kind) {
                     .ints => int_vals[0][agg_i],
                     .strs => str_vals[0][agg_i],
+                    .runs => .{ .kind = agg.kind },
                     .none => .{ .kind = agg.kind },
                 };
                 switch (acc.kind) {
@@ -6024,14 +8139,14 @@ fn finishGroups(allocator: std.mem.Allocator, acc: *GroupAcc, query: sql.Query) 
                     .strs => for (str_vals) |sts| {
                         if (agg_i < sts.len) widenIntegerSum(&template, sts[agg_i]);
                     },
-                    .none => {},
+                    .runs, .none => {},
                 }
                 var col = try finalizeAgg(allocator, template, dummy, try aggName(allocator, agg), n);
                 if (n > 0) {
                     switch (acc.kind) {
                         .ints => for (int_vals, 0..) |sts, gi| try writeAggCell(&col, sts[agg_i], gi, allocator),
                         .strs => for (str_vals, 0..) |sts, gi| try writeAggCell(&col, sts[agg_i], gi, allocator),
-                        .none => {},
+                        .runs, .none => {},
                     }
                 }
                 out_cols[col_i] = col;
@@ -6411,10 +8526,21 @@ fn globalByteAggFromStats(
     query: sql.Query,
     states: []AggState,
     wanted: ?[]const []const u8,
+    sample: *?Batch,
 ) !bool {
     if (query.where != null or aggIsDistinct(query)) return false;
-    var reader = try parquet.openLocation(allocator, t, path);
-    defer reader.close();
+    const remote = aws.isRemote(path);
+    var owned: ?parquet.Reader = null;
+    defer if (owned) |*r| r.close();
+    var lease: ?parquet.MetaLease = null;
+    defer if (lease) |*held| held.release();
+    const reader: parquet.Reader = if (remote) blk: {
+        owned = try parquet.openLocation(allocator, t, path);
+        break :blk owned.?;
+    } else blk: {
+        lease = try parquet.leaseLocalMeta(t.io, path);
+        break :blk lease.?.reader;
+    };
     const picked = try pickParquetColumns(allocator, reader, wanted);
     defer allocator.free(picked);
     const nrg = reader.numRowGroups();
@@ -6509,6 +8635,7 @@ fn globalByteAggFromStats(
             .sum, .avg => return false,
         }
     }
+    if (sample.* == null) sample.* = try emptyFromPicked(allocator, reader, picked);
     return true;
 }
 
@@ -6541,11 +8668,21 @@ fn globalNumAggFromStats(
     query: sql.Query,
     states: []AggState,
     wanted: ?[]const []const u8,
+    sample: *?Batch,
 ) !bool {
-    _ = wanted;
     if (query.where != null or aggIsDistinct(query)) return false;
-    var reader = try parquet.openLocation(allocator, t, path);
-    defer reader.close();
+    const remote = aws.isRemote(path);
+    var owned: ?parquet.Reader = null;
+    defer if (owned) |*r| r.close();
+    var lease: ?parquet.MetaLease = null;
+    defer if (lease) |*held| held.release();
+    const reader: parquet.Reader = if (remote) blk: {
+        owned = try parquet.openLocation(allocator, t, path);
+        break :blk owned.?;
+    } else blk: {
+        lease = try parquet.leaseLocalMeta(t.io, path);
+        break :blk lease.?.reader;
+    };
     const nrg = reader.numRowGroups();
     if (nrg <= 0) return false;
 
@@ -6714,6 +8851,343 @@ fn globalNumAggFromStats(
             .sum, .avg => return false,
         }
     }
+    if (sample.* == null) {
+        const picked = try pickParquetColumns(allocator, reader, wanted);
+        defer allocator.free(picked);
+        sample.* = try emptyFromPicked(allocator, reader, picked);
+    }
+    return true;
+}
+
+fn distinctIntShape(query: sql.Query) bool {
+    if (query.where != null or query.group_by.len != 0 or query.grouping_sets.len != 0 or query.hasWindow()) return false;
+    if (query.items.len == 0) return false;
+    for (query.items) |item| {
+        if (item != .agg or item.agg.kind != .count or !item.agg.distinct) return false;
+        if (item.agg.arg == null) return false;
+    }
+    return true;
+}
+
+const DistinctJob = struct {
+    path: []const u8,
+    cols: []const i32,
+    widths: []const u8,
+    bits: []const bool,
+    mins: []const i64,
+    spans: []const u64,
+    words: [][]u64,
+    lo: i32,
+    hi: i32,
+    maps: []std.AutoHashMapUnmanaged(i64, void),
+    cancel: ?*CancelState,
+    err: ?anyerror = null,
+};
+
+/// Bits, not a hash bucket, while the integer domain stays inside 8 MiB.
+const distinct_bitset_span: u64 = 1 << 26;
+
+fn distinctJob(job: *DistinctJob) error{Canceled}!void {
+    bindCancel(job.cancel);
+    defer bindCancel(null);
+    distinctJobInner(job) catch |err| switch (err) {
+        error.QueryCanceled => return error.Canceled,
+        else => job.err = err,
+    };
+}
+
+fn distinctJobInner(job: *DistinctJob) !void {
+    const heap = std.heap.smp_allocator;
+    var reader = try parquet.openLocalPath(heap, job.path);
+    defer reader.close();
+    var none: [0]u8 = .{};
+    var slice = RgSlice{ .lo = job.lo, .hi = job.hi, .where = null, .stats = null, .seen = &none };
+    var hook = parquet.RgHook{ .keep = keepRowGroupSlice, .user = &slice };
+    var br = try reader.openBatchFilteredThread(job.cols, 262144, &hook, false, true, false);
+    defer br.close();
+    while (try br.next()) |rb_val| {
+        try checkCancel();
+        var rb = rb_val;
+        defer rb.deinit();
+        if (rb.numRows() <= 0) continue;
+        for (job.widths, job.maps, job.words, job.bits, job.mins, job.spans, 0..) |width, *map, words, bit, min, span, pi| {
+            const vals = try rb.columnValues(@intCast(pi));
+            if (vals.n <= 0) continue;
+            const n: usize = @intCast(vals.n);
+            const bytes = vals.ptr[0 .. n * width];
+            try insertDistinct(map, bit, words, min, span, bytes, n, width, vals.nulls);
+        }
+    }
+}
+
+const IntDomain = struct { min: i64, max: i64 };
+
+fn readStatInt(bytes: []const u8, width: u8) ?i64 {
+    if (width == 4 and bytes.len >= 4) return std.mem.readInt(i32, bytes[0..4], .little);
+    if (width == 8 and bytes.len >= 8) return std.mem.readInt(i64, bytes[0..8], .little);
+    return null;
+}
+
+fn intDomain(reader: parquet.Reader, col: i32, width: u8) ?IntDomain {
+    var gmin: i64 = 0;
+    var gmax: i64 = 0;
+    var any = false;
+    var rg: i32 = 0;
+    const nrg = reader.numRowGroups();
+    while (rg < nrg) : (rg += 1) {
+        const b = reader.columnBounds(rg, col) catch return null;
+        if (b.num_values <= 0) continue;
+        if (b.has_null_count != 0 and b.null_count == b.num_values) continue;
+        if (b.has_min_max == 0 or b.min_exact == 0 or b.max_exact == 0) return null;
+        const mn = readStatInt(b.minBytes(), width) orelse return null;
+        const mx = readStatInt(b.maxBytes(), width) orelse return null;
+        if (!any or mn < gmin) gmin = mn;
+        if (!any or mx > gmax) gmax = mx;
+        any = true;
+    }
+    if (!any) return .{ .min = 0, .max = -1 };
+    return .{ .min = gmin, .max = gmax };
+}
+
+fn noteDomain(mins: []i64, spans: []u64, bits: []bool, ai: usize, dom: ?IntDomain) void {
+    bits[ai] = false;
+    spans[ai] = 0;
+    if (dom) |d| if (domainSpan(d.min, d.max)) |sp| {
+        mins[ai] = d.min;
+        spans[ai] = sp;
+        bits[ai] = true;
+    };
+}
+
+fn mergeDomain(mins: []i64, spans: []u64, bits: []bool, ai: usize, dom: ?IntDomain) void {
+    const d = dom orelse {
+        bits[ai] = false;
+        return;
+    };
+    if (!bits[ai]) return;
+    if (spans[ai] == 0) {
+        noteDomain(mins, spans, bits, ai, d);
+        return;
+    }
+    const old_max: i64 = mins[ai] + @as(i64, @intCast(spans[ai] - 1));
+    const lo: i64 = if (d.min < mins[ai]) d.min else mins[ai];
+    const hi: i64 = if (d.max > old_max) d.max else old_max;
+    if (domainSpan(lo, hi)) |sp| {
+        mins[ai] = lo;
+        spans[ai] = sp;
+    } else bits[ai] = false;
+}
+
+fn domainSpan(min: i64, max: i64) ?u64 {
+    if (max < min) return 0;
+    const span: i128 = @as(i128, max) - @as(i128, min) + 1;
+    if (span <= 0 or span > distinct_bitset_span) return null;
+    return @intCast(span);
+}
+
+fn insertDistinct(
+    map: *std.AutoHashMapUnmanaged(i64, void),
+    bits: bool,
+    words: []u64,
+    min: i64,
+    span: u64,
+    bytes: []const u8,
+    n: usize,
+    width: u8,
+    nulls: ?[*]const u8,
+) !void {
+    const heap = std.heap.smp_allocator;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        if ((i & 8191) == 0) try pollCancel();
+        if (arrowIsNull(nulls, i)) continue;
+        const off = i * width;
+        const v: i64 = if (width == 4)
+            @as(i64, std.mem.readInt(i32, bytes[off..][0..4], .little))
+        else
+            std.mem.readInt(i64, bytes[off..][0..8], .little);
+        if (bits) {
+            if (span == 0 or v < min) return error.ParquetStatsFailed;
+            const delta: u64 = @intCast(v - min);
+            if (delta >= span) return error.ParquetStatsFailed;
+            words[delta >> 6] |= @as(u64, 1) << @truncate(delta);
+        } else try map.put(heap, v, {});
+    }
+}
+
+fn distinctIntFiles(
+    allocator: std.mem.Allocator,
+    t: vfs.Transport,
+    files: []const iceberg.DataFile,
+    query: sql.Query,
+    states: []AggState,
+    sample: *?Batch,
+) !bool {
+    if (comptime builtin.cpu.arch == .wasm32 or builtin.single_threaded) return false;
+    if (!distinctIntShape(query) or filesHaveDeletes(files)) return false;
+    const nagg = states.len;
+    if (nagg == 0) return false;
+    const heap = std.heap.smp_allocator;
+    const cols = try heap.alloc(i32, nagg);
+    defer heap.free(cols);
+    const widths = try heap.alloc(u8, nagg);
+    defer heap.free(widths);
+    const bits = try heap.alloc(bool, nagg);
+    defer heap.free(bits);
+    const mins = try heap.alloc(i64, nagg);
+    defer heap.free(mins);
+    const spans = try heap.alloc(u64, nagg);
+    defer heap.free(spans);
+    @memset(bits, false);
+    @memset(mins, 0);
+    @memset(spans, 0);
+    var planned = false;
+    for (files) |file| {
+        if (file.format != .parquet or file.bytes != null or aws.isRemote(file.path)) return false;
+        var reader = try parquet.openLocation(allocator, t, file.path);
+        defer reader.close();
+        var ai: usize = 0;
+        for (query.items) |item| {
+            if (item != .agg) continue;
+            const name = item.agg.arg orelse return false;
+            var col_i: i32 = 0;
+            var found = false;
+            while (col_i < reader.numColumns()) : (col_i += 1) {
+                const meta = reader.column(col_i) orelse continue;
+                if (!colSame(meta.name, name)) continue;
+                const logical = parquet.columnLogical(reader, col_i);
+                const lid: parquet.LogicalId = @enumFromInt(logical.id);
+                if (lid == .uuid or lid == .timestamp or reader.columnRepLevel(col_i) != 0) return false;
+                const width: u8 = switch (meta.physical_type) {
+                    .int32 => 4,
+                    .int64 => 8,
+                    else => return false,
+                };
+                const dom = intDomain(reader, col_i, width);
+                if (!planned) {
+                    cols[ai] = col_i;
+                    widths[ai] = width;
+                    noteDomain(mins, spans, bits, ai, dom);
+                } else if (cols[ai] != col_i or widths[ai] != width) {
+                    return false;
+                } else mergeDomain(mins, spans, bits, ai, dom);
+                found = true;
+                break;
+            }
+            if (!found) return false;
+            ai += 1;
+        }
+        if (!planned) {
+            const picked = try pickParquetColumns(allocator, reader, null);
+            defer allocator.free(picked);
+            planned = true;
+        }
+    }
+    if (!planned) return false;
+    {
+        var reader = try parquet.openLocation(allocator, t, files[0].path);
+        defer reader.close();
+        sample.* = try emptyFromPicked(allocator, reader, cols);
+    }
+
+    const global: []std.AutoHashMapUnmanaged(i64, void) = try heap.alloc(std.AutoHashMapUnmanaged(i64, void), nagg);
+    defer heap.free(global);
+    for (global) |*m| m.* = .empty;
+    defer for (global) |*m| m.deinit(heap);
+    const gwords = try heap.alloc([]u64, nagg);
+    defer heap.free(gwords);
+    var none_words: [0]u64 = .{};
+    for (gwords, spans, bits) |*slot, sp, bit| {
+        if (!bit or sp == 0) {
+            slot.* = &none_words;
+            continue;
+        }
+        const nwords = (sp + 63) / 64;
+        const buf = try heap.alloc(u64, nwords);
+        @memset(buf, 0);
+        slot.* = buf;
+    }
+    defer for (gwords) |buf| if (buf.len > 0) heap.free(buf);
+
+    for (files) |file| {
+        var reader = try parquet.openLocation(allocator, t, file.path);
+        defer reader.close();
+        const nrg = reader.numRowGroups();
+        if (nrg <= 0) continue;
+        const width_n = @min(scanWidth(), @as(usize, @intCast(nrg)));
+        const groups: i32 = @intCast((@as(usize, @intCast(nrg)) + width_n - 1) / width_n);
+        const jobs = try heap.alloc(DistinctJob, width_n);
+        defer heap.free(jobs);
+        for (jobs, 0..) |*job, w| {
+            const maps = try heap.alloc(std.AutoHashMapUnmanaged(i64, void), nagg);
+            for (maps) |*m| m.* = .empty;
+            const words = try heap.alloc([]u64, nagg);
+            for (words, spans, bits) |*slot, sp, bit| {
+                if (!bit or sp == 0) {
+                    slot.* = &none_words;
+                    continue;
+                }
+                const buf = try heap.alloc(u64, (sp + 63) / 64);
+                @memset(buf, 0);
+                slot.* = buf;
+            }
+            const lo: i32 = @intCast(w * @as(usize, @intCast(groups)));
+            var hi: i32 = lo + groups;
+            if (hi > nrg) hi = nrg;
+            job.* = .{
+                .path = file.path,
+                .cols = cols,
+                .widths = widths,
+                .bits = bits,
+                .mins = mins,
+                .spans = spans,
+                .words = words,
+                .lo = lo,
+                .hi = hi,
+                .maps = maps,
+                .cancel = bound_cancel,
+            };
+        }
+        defer for (jobs) |job| {
+            for (job.maps) |*m| m.deinit(heap);
+            heap.free(job.maps);
+            for (job.words) |buf| if (buf.len > 0) heap.free(buf);
+            heap.free(job.words);
+        };
+
+        var group: std.Io.Group = .init;
+        var joined = false;
+        defer if (!joined) group.cancel(t.io);
+        for (jobs) |*job| {
+            group.concurrent(t.io, distinctJob, .{job}) catch |err| switch (err) {
+                error.ConcurrencyUnavailable => try distinctJobInner(job),
+            };
+        }
+        group.await(t.io) catch |err| {
+            joined = true;
+            if (err == error.Canceled) return error.QueryCanceled;
+            return err;
+        };
+        joined = true;
+        for (jobs) |job| if (job.err) |e| return e;
+        for (jobs) |job| {
+            for (global, job.maps, bits) |*dst, *src, bit| {
+                if (bit) continue;
+                var it = src.iterator();
+                while (it.next()) |e| try dst.put(heap, e.key_ptr.*, {});
+            }
+            for (gwords, job.words) |dst, src| {
+                for (dst, src) |*d, s| d.* |= s;
+            }
+        }
+    }
+    for (states, global, gwords, bits) |*st, *m, words, bit| {
+        if (bit) {
+            var n: u64 = 0;
+            for (words) |w| n += @popCount(w);
+            st.count = n;
+        } else st.count = @intCast(m.count());
+    }
     return true;
 }
 
@@ -6734,8 +9208,11 @@ fn executeGlobalAgg(
     const states = try makeStates(allocator, query);
     var sample: ?Batch = null;
     var any = false;
+    const distinct_ints = try distinctIntFiles(allocator, t, files, query, states, &sample);
+    if (distinct_ints) any = true;
 
     for (files) |file| {
+        if (distinct_ints) break;
         try checkCancel();
         if (query.where) |expr| {
             if (iceberg.canSkipFile(file, expr)) {
@@ -6784,8 +9261,8 @@ fn executeGlobalAgg(
             },
             .parquet => {
                 if (try globalCountFromZone(allocator, t, file.path, query, states, stats, wanted, &sample) or
-                    try globalByteAggFromStats(allocator, t, file.path, query, states, wanted) or
-                    try globalNumAggFromStats(allocator, t, file.path, query, states, wanted))
+                    try globalByteAggFromStats(allocator, t, file.path, query, states, wanted, &sample) or
+                    try globalNumAggFromStats(allocator, t, file.path, query, states, wanted, &sample))
                 {
                     any = true;
                     if (sample == null) {
@@ -9102,7 +11579,7 @@ fn evalLike(input: Batch, row: usize, pred: sql.Like, query: ?sql.Query) !bool {
     const col = input.columns[idx];
     if (col.isNull(row)) return false;
     if (col.data_type != .utf8) return error.TypeMismatch;
-    return likeMatch(col.strAt(row), pred.pattern, pred.escape);
+    return likeMatch(col.strAt(row), pred.pattern, pred.escape, pred.fold);
 }
 
 fn evalInList(input: Batch, row: usize, pred: sql.InList, query: ?sql.Query) !bool {
@@ -9153,6 +11630,7 @@ const LikePlan = struct {
     shape: enum { general, prefix, suffix, contains, exact } = .general,
     pattern: []const u8 = &.{},
     escape: u8 = 0,
+    fold: bool = false,
 };
 
 const PlainScan = struct {
@@ -9177,7 +11655,7 @@ fn glacierPlainPage(data: [*]const u8, size: usize, nvalues: i32, ctx: ?*anyopaq
 fn countPlainFast(bytes: []const u8, nvalues: i32, plan: *const LikePlan) ?u64 {
     const n: usize = @intCast(nvalues);
     if (plan.kind == .all) return @intCast(nvalues);
-    if (plan.kind != .segs or plan.shape == .general or plan.n != 1) {
+    if (plan.fold or plan.kind != .segs or plan.shape == .general or plan.n != 1) {
         var matched: u64 = 0;
         var off: usize = 0;
         var i: usize = 0;
@@ -9205,7 +11683,7 @@ fn countPlainFast(bytes: []const u8, nvalues: i32, plan: *const LikePlan) ?u64 {
             .prefix => s.len >= lit.len and std.mem.eql(u8, s[0..lit.len], lit),
             .suffix => s.len >= lit.len and std.mem.eql(u8, s[s.len - lit.len ..], lit),
             .exact => s.len == lit.len and std.mem.eql(u8, s, lit),
-            .contains => findLikeLit(s, plan.segs[0]) != null,
+            .contains => findLikeLit(s, plan.segs[0], false) != null,
             .general => false,
         };
         if (hit) matched += 1;
@@ -9233,8 +11711,8 @@ fn packLikeHead(lit: []const u8) struct { head: u64, n: u8 } {
 /// Split a `%`-only pattern once. `_`, an escape, or a non-ASCII byte stays on
 /// the code-point matcher. The segments are the same shape DuckDB binds:
 /// literals in order, plus whether the pattern starts or ends with `%`.
-fn compileLike(pat: []const u8, esc: u8) LikePlan {
-    var plan = LikePlan{ .pattern = pat, .escape = esc };
+fn compileLike(pat: []const u8, esc: u8, fold: bool) LikePlan {
+    var plan = LikePlan{ .pattern = pat, .escape = esc, .fold = fold };
     if (esc != 0) {
         plan.kind = .utf8;
         return plan;
@@ -9292,7 +11770,14 @@ fn findByte(hay: []const u8, byte: u8) ?usize {
     return std.mem.indexOfScalar(u8, hay, byte);
 }
 
-fn likeSegAt(seg: LikeSeg, hay: []const u8) bool {
+fn likeSegAt(seg: LikeSeg, hay: []const u8, fold: bool) bool {
+    if (fold) {
+        if (hay.len < seg.lit.len) return false;
+        for (seg.lit, hay[0..seg.lit.len]) |p, h| {
+            if (std.ascii.toLower(p) != std.ascii.toLower(h)) return false;
+        }
+        return true;
+    }
     if (seg.lit.len == 1) return hay.len > 0 and hay[0] == seg.lit[0];
     switch (seg.head_n) {
         2 => if (std.mem.readInt(u16, hay[0..2], .little) != @as(u16, @truncate(seg.head))) return false,
@@ -9305,17 +11790,25 @@ fn likeSegAt(seg: LikeSeg, hay: []const u8) bool {
 }
 
 /// First byte via memchr, then the widest integer that fits the literal.
-fn findLikeLit(hay: []const u8, seg: LikeSeg) ?usize {
+fn findLikeLit(hay: []const u8, seg: LikeSeg, fold: bool) ?usize {
     const n = seg.lit.len;
     if (n == 0) return 0;
     if (n > hay.len) return null;
+    if (fold) {
+        var i: usize = 0;
+        const stop = hay.len - n + 1;
+        while (i < stop) : (i += 1) {
+            if (likeSegAt(seg, hay[i..], true)) return i;
+        }
+        return null;
+    }
     if (n == 1) return findByte(hay, seg.lit[0]);
     var i: usize = 0;
     const stop = hay.len - n + 1;
     while (i < stop) {
         const rel = findByte(hay[i..stop], seg.lit[0]) orelse return null;
         const at = i + rel;
-        if (likeSegAt(seg, hay[at..])) return at;
+        if (likeSegAt(seg, hay[at..], false)) return at;
         i = at + 1;
     }
     return null;
@@ -9325,14 +11818,14 @@ fn likePlanMatch(plan: *const LikePlan, str: []const u8) bool {
     switch (plan.kind) {
         .empty => return str.len == 0,
         .all => return true,
-        .utf8 => return likeUtf8(str, plan.pattern, plan.escape),
+        .utf8 => return likeUtf8(str, plan.pattern, plan.escape, plan.fold),
         .segs => {},
     }
     var seg_i: usize = 0;
     var s = str;
     if (!plan.start_pct) {
         const seg = plan.segs[0];
-        if (s.len < seg.lit.len or !likeSegAt(seg, s)) return false;
+        if (s.len < seg.lit.len or !likeSegAt(seg, s, plan.fold)) return false;
         s = s[seg.lit.len..];
         seg_i = 1;
         if (plan.n == 1) return plan.end_pct or s.len == 0;
@@ -9340,24 +11833,38 @@ fn likePlanMatch(plan: *const LikePlan, str: []const u8) bool {
     const last = plan.n - 1;
     while (seg_i < last) : (seg_i += 1) {
         const seg = plan.segs[seg_i];
-        const at = findLikeLit(s, seg) orelse return false;
+        const at = findLikeLit(s, seg, plan.fold) orelse return false;
         const skip = at + seg.lit.len;
         s = s[skip..];
     }
     const end = plan.segs[last];
     if (!plan.end_pct) {
         if (s.len < end.lit.len) return false;
-        return likeSegAt(end, s[s.len - end.lit.len ..]);
+        return likeSegAt(end, s[s.len - end.lit.len ..], plan.fold);
     }
-    return findLikeLit(s, end) != null;
+    return findLikeLit(s, end, plan.fold) != null;
 }
 
-fn likeMatch(str: []const u8, pat: []const u8, esc: u8) bool {
-    const plan = compileLike(pat, esc);
+fn likeMatch(str: []const u8, pat: []const u8, esc: u8, fold: bool) bool {
+    const plan = compileLike(pat, esc, fold);
     return likePlanMatch(&plan, str);
 }
 
-fn likeUtf8(str: []const u8, pat: []const u8, esc: u8) bool {
+fn foldCp(cp: u21) u21 {
+    if (cp >= 'A' and cp <= 'Z') return cp + ('a' - 'A');
+    if (cp >= 0xC0 and cp <= 0xDE and cp != 0xD7) return cp + 0x20;
+    return cp;
+}
+
+fn cpEqual(a: []const u8, b: []const u8, fold: bool) bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    if (!fold) return false;
+    const ca = std.unicode.utf8Decode(a) catch return false;
+    const cb = std.unicode.utf8Decode(b) catch return false;
+    return foldCp(ca) == foldCp(cb);
+}
+
+fn likeUtf8(str: []const u8, pat: []const u8, esc: u8, fold: bool) bool {
     const step_cap: usize = 1 << 20;
     var steps: usize = 0;
     var si: usize = 0;
@@ -9374,7 +11881,7 @@ fn likeUtf8(str: []const u8, pat: []const u8, esc: u8) bool {
                 const plen = utf8Step(pat, pi + 1);
                 const slen = utf8Step(str, si);
                 if (plen == slen and pi + 1 + plen <= pat.len and si + slen <= str.len and
-                    std.mem.eql(u8, pat[pi + 1 ..][0..plen], str[si..][0..slen]))
+                    cpEqual(pat[pi + 1 ..][0..plen], str[si..][0..slen], fold))
                 {
                     pi += 1 + plen;
                     si += slen;
@@ -9394,8 +11901,8 @@ fn likeUtf8(str: []const u8, pat: []const u8, esc: u8) bool {
         } else if (pi < pat.len and si < str.len) {
             const plen = utf8Step(pat, pi);
             const slen = utf8Step(str, si);
-            if (plen == slen and pi + plen <= pat.len and si + slen <= str.len and
-                std.mem.eql(u8, pat[pi..][0..plen], str[si..][0..slen]))
+            if (pi + plen <= pat.len and si + slen <= str.len and
+                cpEqual(pat[pi..][0..plen], str[si..][0..slen], fold))
             {
                 pi += plen;
                 si += slen;
@@ -11462,6 +13969,57 @@ fn compareCells(col: Column, a: usize, b: usize) std.math.Order {
         .uuid => std.mem.order(u8, &col.uuids[a], &col.uuids[b]),
         .decimal128 => std.math.order(col.i128s[a], col.i128s[b]),
     };
+}
+
+fn topKBatch(allocator: std.mem.Allocator, input: Batch, keys: []const sql.OrderBy, keep: usize) !Batch {
+    if (keep == 0 or input.len == 0) {
+        const none: []const usize = &.{};
+        return gatherRows(allocator, input, none);
+    }
+    if (keep >= input.len or keys.len == 0) return sortBatch(allocator, input, keys);
+    for (keys) |ob| _ = try input.lookup(ob.column);
+    const ctx = SortCtx{ .batch = input, .keys = keys };
+    const heap = try allocator.alloc(usize, keep);
+    defer allocator.free(heap);
+    var n: usize = 0;
+    var row: usize = 0;
+    while (row < input.len) : (row += 1) {
+        if ((row & 8191) == 0) try pollCancel();
+        if (n < keep) {
+            heap[n] = row;
+            n += 1;
+            siftUpWorst(ctx, heap[0..n], n - 1);
+        } else if (ctx.lessThan(row, heap[0])) {
+            heap[0] = row;
+            siftDownWorst(ctx, heap[0..n], 0);
+        }
+    }
+    try sortChecked(heap[0..n], ctx);
+    return gatherRows(allocator, input, heap[0..n]);
+}
+
+fn siftUpWorst(ctx: SortCtx, heap: []usize, start: usize) void {
+    var i = start;
+    while (i > 0) {
+        const parent = (i - 1) / 2;
+        if (!ctx.lessThan(heap[parent], heap[i])) break;
+        std.mem.swap(usize, &heap[parent], &heap[i]);
+        i = parent;
+    }
+}
+
+fn siftDownWorst(ctx: SortCtx, heap: []usize, start: usize) void {
+    var i = start;
+    while (true) {
+        var worst = i;
+        const left = i * 2 + 1;
+        const right = left + 1;
+        if (left < heap.len and ctx.lessThan(heap[worst], heap[left])) worst = left;
+        if (right < heap.len and ctx.lessThan(heap[worst], heap[right])) worst = right;
+        if (worst == i) break;
+        std.mem.swap(usize, &heap[worst], &heap[i]);
+        i = worst;
+    }
 }
 
 fn sortBatch(allocator: std.mem.Allocator, input: Batch, keys: []const sql.OrderBy) !Batch {

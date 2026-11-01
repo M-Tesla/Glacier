@@ -148,9 +148,10 @@ carquet_mmap_info_t* carquet_mmap_open(const char* path, carquet_error_t* error)
         return NULL;
     }
 
-    /* Analytics scans walk column chunks in file-offset order and benefit from
-     * sequential readahead more than random-page heuristics. */
-    madvise(mmap_info->data, mmap_info->size, MADV_SEQUENTIAL);
+    /* Do not mark the whole file sequential. A one-column scan would then
+     * readahead every neighboring column. The batch reader asks for each
+     * column chunk it is about to read. */
+    madvise(mmap_info->data, mmap_info->size, MADV_RANDOM);
 
     mmap_info->is_valid = true;
     return mmap_info;

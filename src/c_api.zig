@@ -335,7 +335,7 @@ pub export fn glacier_free(p: ?*anyopaque) callconv(.c) void {
 }
 
 pub export fn glacier_version() callconv(.c) [*:0]const u8 {
-    return "0.7.1";
+    return "0.7.2";
 }
 
 pub export fn glacier_api_version() callconv(.c) c_int {
@@ -414,7 +414,7 @@ test "C ABI executes arbitrary SQL not a hardcoded select" {
     defer glacier_close(db);
     _ = glacier_connect(db, &err) orelse return error.ConnectFailed;
 
-    try std.testing.expectEqualStrings("0.7.1", std.mem.span(glacier_version()));
+    try std.testing.expectEqualStrings("0.7.2", std.mem.span(glacier_version()));
     try std.testing.expectEqual(@as(c_int, 2), glacier_api_version());
     {
         var q = try runSql(db, "SELECT 1; SELECT 2");

@@ -8,7 +8,7 @@
 [![CI](https://github.com/M-Tesla/Glacier/actions/workflows/ci.yml/badge.svg)](https://github.com/M-Tesla/Glacier/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Status](https://img.shields.io/badge/status-0.7-blue.svg)]()
-[![Version](https://img.shields.io/badge/version-0.7.1-blue.svg)]()
+[![Version](https://img.shields.io/badge/version-0.7.2-blue.svg)]()
 
 </div>
 
@@ -16,7 +16,7 @@ Glacier is an OLAP engine. A connection is a session of named catalogs (a Parque
 
 The query engine is Zig 0.16. Parquet, Avro, and in-memory Arrow are small C libraries (carquet, libavro, nanoarrow), not a from-scratch codec stack.
 
-`glacier.version()` is **0.7.1**. That is the product number. `glacier.api_version()` is **2**: a query string may hold several statements, and the call returns the last result. A file path remains a one-catalog shortcut. 0.3 catalog session, 0.4 writes through the catalog, 0.5 `glacier serve`, 0.6 streaming, and 0.7 edge identity are this release. Linux `glacier-ui` is the same number. It was built and tested on **Linux**. The commands in this README are bash (`export`, `$ZIG`, `./zig-out/bin/glacier`, `libglacier.so`). They are not a Windows playbook; cmd/PowerShell, `.exe` / `.dll`, and paths will differ, and that path was not used here.
+`glacier.version()` is **0.7.2**. That is the product number. `glacier.api_version()` is **2**: a query string may hold several statements, and the call returns the last result. A file path remains a one-catalog shortcut. 0.3 catalog session, 0.4 writes through the catalog, 0.5 `glacier serve`, 0.6 streaming, and 0.7 edge identity are this release. Linux `glacier-ui` is the same number. It was built and tested on **Linux**. The commands in this README are bash (`export`, `$ZIG`, `./zig-out/bin/glacier`, `libglacier.so`). They are not a Windows playbook; cmd/PowerShell, `.exe` / `.dll`, and paths will differ, and that path was not used here.
 
 CI in this repo: `zig build test` on Linux and macOS; on Windows only `zig build` (compile, no test suite). Python tests and manylinux wheels (`manylinux_2_28` x86_64 and aarch64) run on Ubuntu. WASM on Ubuntu.
 
@@ -24,7 +24,7 @@ CI in this repo: `zig build test` on Linux and macOS; on Windows only `zig build
 
 ## Versions
 
-Shipped rows are what `glacier.version()` has already printed. 0.7.1 is this release.
+Shipped rows are what `glacier.version()` has already printed. 0.7.2 is this release.
 
 | Number | Name | What is true |
 | --- | --- | --- |
@@ -153,10 +153,25 @@ The scan answers more aggregates from the column encoding.
 
 ---
 
+## Update v0.7.2
+
+The scan answers more of a query from the statement shape and the file footer.
+
+- **Groups.** `GROUP BY` of one integer and `SUM` of a double keeps a sorted run when the key is ordered, and a dense array when the key domain fits. `COUNT(*)` of one integer uses that dense array. `ORDER BY ... LIMIT` of a raw scan keeps only the requested rows.
+- **Distinct.** `COUNT(DISTINCT)` of an integer uses a bit set when the domain fits.
+- **Footer.** `MIN` and `MAX` of a number, a date, or exact text come from the column statistics.
+- **Window.** `COUNT(*)` where `ROW_NUMBER()` is 1 counts the partitions. `MAX` of a prefix `SUM` of a non-negative column is the total sum.
+- **Read.** A scan asks for each column chunk it is about to read.
+- **ILIKE.** `ILIKE` and `NOT ILIKE` match `LIKE` without case, for ASCII and Latin-1 letters.
+
+`glacier.api_version()` stays 2. `glacier.version()` is 0.7.2.
+
+---
+
 ## What this tree does
 
 - **SELECT.** `SELECT` (including `SELECT 1` / `SELECT NULL` with no table), `DISTINCT`, `GROUP BY` / `HAVING`, `ORDER BY` (several columns; nulls last on `ASC`), `LIMIT` / `OFFSET`. `GROUP BY` accepts expressions; a select expression that is not a group key uses the first row in the group. `GROUP BY GROUPING SETS ((a), (a, b), ())` runs one aggregation per set. A column left out of a set is null, and `()` is the total. `ROLLUP (a, b)` expands to `(a, b)`, `(a)`, `()`. `CUBE (a, b)` expands to every subset. `GROUPING(col)` is 0 in a set that names the column and 1 in a set that does not. A window may follow the sets. `WINDOW name AS (…)` names a spec for `OVER name`. `GROUPS` counts peer groups. `EXPLAIN` prints the plan of the statement that follows (the scan mode and how many files a `WHERE` would skip) and does not run it.
-- **Predicates.** `WHERE` with `AND` / `OR`, comparisons, `IS [NOT] NULL`, `LIKE`, `IN` (literals or `SELECT`), `BETWEEN`, scalar subquery, `EXISTS` / `NOT EXISTS`. A subquery may name the outer alias (`FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.id = a.id)`). The same alias works in a scalar subquery in the select list and in `HAVING`. `LATERAL` runs the right subquery once per left row.
+- **Predicates.** `WHERE` with `AND` / `OR`, comparisons, `IS [NOT] NULL`, `LIKE` / `ILIKE`, `IN` (literals or `SELECT`), `BETWEEN`, scalar subquery, `EXISTS` / `NOT EXISTS`. A subquery may name the outer alias (`FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.id = a.id)`). The same alias works in a scalar subquery in the select list and in `HAVING`. `LATERAL` runs the right subquery once per left row.
 - **Set and subquery.** `UNION` / `UNION ALL` (same schema), `FROM (SELECT …)`, `WITH t AS (SELECT …)`, `WITH RECURSIVE` (the step repeats on the previous round, up to 64 rounds), `VALUES (…), (…)` as a query or `FROM (VALUES …)`, scalar subquery in the select list (`SELECT (SELECT 1)`; zero rows is null, more than one row is an error). A scalar subquery there may also name the outer alias.
 - **JOIN.** `INNER` / `LEFT` / `RIGHT` / `FULL JOIN … ON` (equalities, including `AND` of equalities), `USING (cols)`, and `NATURAL JOIN`. A comma between two tables is an inner join with no keys, filtered by `WHERE`. `USING` and `NATURAL` keep each shared column once: the shared names come first, then the other columns of the left input, then the other columns of the right input. A row that matches on one side only takes that side's value. Null keys do not match. LEFT keeps every left row. `COUNT(*)` after a JOIN counts matches from key frequencies; it does not build the joined rows. `WHERE`, `GROUP BY`, `COUNT(col)`, and other aggregates still join first.
 - **Aggregates.** `COUNT` / `SUM` / `AVG` / `MIN` / `MAX` (`COUNT(*)` counts every row; the others skip nulls), `COUNT` / `SUM` / `AVG` / `MIN` / `MAX(DISTINCT col)`.
@@ -308,7 +323,7 @@ cd bindings/rust && cargo test
 
 **1.0:** a Windows test suite in CI, or this release says it is a Linux base. Windows CI today compiles and does not run the suite. `pg_glacier` and `ha_glacier` keep their own number.
 
-`glacier.version()` is `0.7.1`. `glacier.api_version()` stays 2. A file path remains the one-catalog shortcut. Issues and CI live in this repo.
+`glacier.version()` is `0.7.2`. `glacier.api_version()` stays 2. A file path remains the one-catalog shortcut. Issues and CI live in this repo.
 
 ---
 

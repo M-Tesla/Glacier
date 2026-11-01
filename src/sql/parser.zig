@@ -150,6 +150,8 @@ pub const Like = struct {
     pattern: []const u8,
     negated: bool,
     escape: u8 = 0,
+    /// `ILIKE`: ASCII and Latin-1 letters match either case.
+    fold: bool = false,
 };
 
 pub const InList = struct {
@@ -692,6 +694,7 @@ const Kind = enum {
     @"or",
     not,
     like,
+    ilike,
     in,
     between,
     case,
@@ -989,6 +992,8 @@ const Lexer = struct {
                 .@"or"
             else if (eqlKw(lexeme, "not"))
                 .not
+            else if (eqlKw(lexeme, "ilike"))
+                .ilike
             else if (eqlKw(lexeme, "like"))
                 .like
             else if (eqlKw(lexeme, "in"))
@@ -1855,7 +1860,7 @@ fn parsePrimary(allocator: std.mem.Allocator, lexer: *Lexer, sql: []const u8, al
 
 fn isPredOp(kind: Kind, sql: []const u8, lexer: *Lexer) bool {
     return switch (kind) {
-        .eq, .ne, .lt, .le, .gt, .ge, .like, .in, .between, .not => true,
+        .eq, .ne, .lt, .le, .gt, .ge, .like, .ilike, .in, .between, .not => true,
         .ident => eqlKw((lexer.peek() catch return false).slice(sql), "is"),
         else => false,
     };
@@ -1896,7 +1901,7 @@ fn parsePredFromLeft(
         kind = (try lexer.next()).kind;
     }
 
-    if (kind == .like) {
+    if (kind == .like or kind == .ilike) {
         const pat = try expect(lexer, .string);
         const pattern = try unescape(allocator, unquote(sql, pat));
         var escape: u8 = 0;
@@ -1912,6 +1917,7 @@ fn parsePredFromLeft(
             .pattern = pattern,
             .negated = negated,
             .escape = escape,
+            .fold = kind == .ilike,
         } });
     }
     if (kind == .in) {

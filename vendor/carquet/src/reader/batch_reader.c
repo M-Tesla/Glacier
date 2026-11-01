@@ -868,6 +868,33 @@ static bool want_preserve_dictionary(
     return column_metadata_dictionary_only(meta);
 }
 
+#if !defined(_WIN32)
+/* Read just this column chunk into the page cache. The file mapping is
+ * MADV_RANDOM, so a fault does not pull the next column. */
+static void advise_column_chunk(carquet_reader_t* file_reader,
+                                 const parquet_column_metadata_t* meta) {
+    if (!file_reader || !file_reader->mmap_data || !file_reader->mmap_info || !meta) return;
+    if (meta->total_compressed_size <= 0) return;
+    int64_t start = meta->data_page_offset;
+    if (meta->has_dictionary_page_offset && meta->dictionary_page_offset >= 0 &&
+        meta->dictionary_page_offset < start) {
+        start = meta->dictionary_page_offset;
+    }
+    if (start < 0) return;
+    int64_t end = start + meta->total_compressed_size;
+    if (end > (int64_t)file_reader->file_size) end = (int64_t)file_reader->file_size;
+    if (end <= start) return;
+    long ps = sysconf(_SC_PAGESIZE);
+    int64_t mask = (ps > 0) ? (int64_t)ps - 1 : (int64_t)4095;
+    int64_t page_lo = start & ~mask;
+    int64_t page_hi = (end + mask) & ~mask;
+    if (page_hi > (int64_t)file_reader->mmap_info->size)
+        page_hi = (int64_t)file_reader->mmap_info->size;
+    if (page_hi <= page_lo) return;
+    madvise(file_reader->mmap_data + page_lo, (size_t)(page_hi - page_lo), MADV_WILLNEED);
+}
+#endif
+
 static void reset_column_reader_for_row_group(
     carquet_column_reader_t* col_reader,
     carquet_reader_t* file_reader,
@@ -898,6 +925,9 @@ static void reset_column_reader_for_row_group(
     }
     col_reader->col_meta = &col_reader->chunk->metadata;
     carquet_column_note_all_present(col_reader);
+#if !defined(_WIN32)
+    advise_column_chunk(file_reader, col_reader->col_meta);
+#endif
 
     /* Decide dictionary preservation up front, before any page is loaded.
      * Pages are pre-loaded (and decoded/sized) ahead of the read phase, so the
